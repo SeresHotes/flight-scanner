@@ -26,7 +26,9 @@
 - Архитектура и фазы — `docs/PLAN.md`; локальный запуск — `docs/RUN.md`.
 - Коллектор и Parquet-озеро (очередь к GraphQL с приоритетами app > crawl, лимит
   ручки, серии в S3, индекс, ретеншн, фазы 1–5) — `docs/COLLECTOR.md`. На VM контейнеры:
-  `planner` (**Rust**, крейт `planner/`, axum `/api/*`), `collector` (Python, порт 8001,
+  `planner` (**Rust**, крейт `planner/`, axum `/api/*`), `dynamics` (бинарник
+  `flights-dynamics` того же крейта и образа: только `/api/dynamics`, `/api/airports`, `/api/health`;
+  Caddy шлёт ему `/api/dynamics`), `collector` (Python, порт 8001,
   единственный с токеном и S3), `crawler` (Python, фоновый обход по календарю: курсор идёт по дням вылета на 180
   дней, на каждом дне — все города, по кругу; только HTTP к коллектору) + `web`. Склад билетов (текущее состояние серий X→ANY)
   живёт в памяти `planner` (`lakestore.rs`/`lakesync.rs`, `docs/TICKETS.md`): читает озеро
@@ -47,7 +49,15 @@
   (`/`, запрос) → `pages/CombosPage` (`/combos/:job`) → `pages/RoutesPage`
   (`/routes/:job`); общее — `frontend/src/planner/` (запрос `query.ts`, API `api.ts`).
 - Динамика цены — отдельная страница `/dynamics` (`pages/DynamicsPage`, `frontend/src/dynamics/`)
-  и ручка `GET /api/dynamics?origin&destination&from&to&history` (`planner/src/dynamics.rs`):
+  и ручка `GET /api/dynamics?origin&destination&from&to&history` (`planner/src/dynamics.rs`).
+  С 09.12.2026 её обслуживает отдельный процесс `flights-dynamics` (`planner/src/bin/flights-dynamics.rs`,
+  `api::dynamics_router`, порт 8002): без склада, джоб и коллектора, аэропорт → город — по
+  `core/geo.json`, автокомплит без `airport_network.json` — по `core/city_names.json`. Так
+  динамику можно поднять отдельно от планировщика (домашний сервер владельца: коллектор +
+  краулер + динамика + та же статика, страницы планировщика там не работают). У планировщика
+  ручка осталась (совместимость). Горячие направления краулера (`CRAWL_HOT_ROUTES`,
+  `docs/COLLECTOR.md`) обновляются чаще общего прохода — у них больше снимков для динамики.
+  Сама ручка:
   история цены направления по снимкам озера — каждый файл X→ANY (и X→Y) без коридора цен,
   чьё окно задевает дни вылета (≤ 31), = снимок на момент загрузки. Читает S3 сам (список
   `tickets/fetched=<день>/origin=<город>/` за `history` дней; из файла — хвост с футером и

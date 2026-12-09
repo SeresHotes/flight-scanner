@@ -1,7 +1,7 @@
 """Настройки фонового сборщика из окружения."""
 import os
 from dataclasses import dataclass, field
-from typing import List
+from typing import List, Tuple
 
 from dotenv import load_dotenv
 
@@ -20,6 +20,16 @@ def _int(name: str, default: int) -> int:
 def _float(name: str, default: float) -> float:
     raw = os.getenv(name)
     return float(raw) if raw not in (None, "") else default
+
+
+def _routes(raw: str) -> List[Tuple[str, str]]:
+    """«MOW-EVN,EVN-MOW» → [("MOW", "EVN"), ("EVN", "MOW")]."""
+    out = []
+    for part in raw.split(","):
+        a, sep, b = part.strip().upper().partition("-")
+        if sep and a and b and a != b:
+            out.append((a, b))
+    return out
 
 
 @dataclass
@@ -46,3 +56,10 @@ class Settings:
     # По умолчанию 0: дошли до конца — сразу снова с сегодняшнего дня (с 04.10.2026; при 24
     # проход за ~полсуток оставлял ручку простаивать до конца суток, данные не обновлялись).
     min_pass_hours: float = field(default_factory=lambda: _float("CRAWL_MIN_PASS_HOURS", 0))
+    # Горячие направления: пары «город → город» (CRAWL_HOT_ROUTES=MOW-EVN,EVN-MOW), которые
+    # обновляются чаще общего прохода — серия X→Y на весь горизонт окнами по
+    # CRAWL_HOT_WINDOW_DAYS дней не реже раза в CRAWL_HOT_HOURS часов, с приоритетом app
+    # (впереди очереди crawl). Динамика цены читает и эти файлы — снимков у пары больше.
+    hot_routes: List[Tuple[str, str]] = field(default_factory=lambda: _routes(os.getenv("CRAWL_HOT_ROUTES", "")))
+    hot_hours: float = field(default_factory=lambda: _float("CRAWL_HOT_HOURS", 3))
+    hot_window_days: int = field(default_factory=lambda: _int("CRAWL_HOT_WINDOW_DAYS", 30))

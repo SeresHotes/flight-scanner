@@ -14,7 +14,7 @@ from typing import Any, Dict, List, Optional
 
 from core.collector_client import CollectorClient, CollectorError
 from crawler.config import Settings
-from crawler.schedule import densities, estimate_pages, merge_cities, sweep
+from crawler.schedule import densities, estimate_pages, hot_requests, merge_cities, sweep
 
 
 def _days(day: str, day_to: Optional[str]) -> List[str]:
@@ -41,7 +41,8 @@ def tick(client: CollectorClient, settings: Settings, *, today: Optional[date] =
     cities = merge_cities(settings.seeds, client.cities())
     coverage = client.coverage()  # X→ANY без коридора
     density = densities(coverage)
-    ours = [q for q in client.queue()
+    queue = client.queue()
+    ours = [q for q in queue
             if q.get("origin") and not q.get("destination") and not q.get("params_key")]
     queued_keys = {(q["origin"], day) for q in ours for day in _days(q["day"], q.get("day_to"))}
     # Глубина очереди — в оценочных страницах, а не в штуках: окно маленького города —
@@ -78,7 +79,8 @@ def tick(client: CollectorClient, settings: Settings, *, today: Optional[date] =
         ids = client.submit_batch([it.request(settings.max_pages) for it in batch], client="crawl",
                                   ttl_seconds=ttl)
         submitted = len(ids)
-    summary.update({"queued_crawl": queued, "queued_pages_est": queued_pages,
+    hot = submit_hot(client, settings, queue, today)
+    summary.update({"hot_submitted": hot, "queued_crawl": queued, "queued_pages_est": queued_pages,
                     "submitted_pages_est": pages - queued_pages, "submitted": submitted,
                     "queued_app": int(health.get("queued_app") or 0),
                     "pass": int(state.get("pass") or 1), "pass_started": state["pass_started"],
@@ -89,6 +91,24 @@ def tick(client: CollectorClient, settings: Settings, *, today: Optional[date] =
     except CollectorError as e:
         print(f"[crawler] сводка не отправлена: {e}")
     return summary
+
+
+def submit_hot(client: CollectorClient, settings: Settings, queue: List[Dict[str, Any]],
+               today: date) -> int:
+    """Горячие направления (CRAWL_HOT_ROUTES): серии X→Y на весь горизонт с приоритетом app.
+    Коллектор не перекачивает окно, полученное меньше CRAWL_HOT_HOURS назад (ttl), — поэтому
+    подавать можно на каждом тике. Возвращает число поданных окон."""
+    if not settings.hot_routes:
+        return 0
+    queued = {(q["origin"], q["destination"]) for q in queue
+              if q.get("origin") and q.get("destination") and not q.get("params_key")}
+    items = hot_requests(settings.hot_routes, today=today, horizon_days=settings.horizon_days,
+                         window_days=settings.hot_window_days, max_pages=settings.max_pages,
+                         queued=queued)
+    if not items:
+        return 0
+    ids = client.submit_batch(items, client="app", ttl_seconds=max(60.0, settings.hot_hours * 3600))
+    return len(ids)
 
 
 def run(settings: Optional[Settings] = None) -> None:
@@ -105,7 +125,7 @@ def run(settings: Optional[Settings] = None) -> None:
                   f"({s['pass_progress'] * 100:.1f} %), с прошлого прохода {s['update']}, нет данных {s['missing']}; "
                   f"городов {s['cities']}, ошибок {s['errors']}; "
                   f"в очереди {s['queued_crawl']} (~{s['queued_pages_est']} стр.), подано {s['submitted']} "
-                  f"(~{s['submitted_pages_est']} стр.)")
+                  f"(~{s['submitted_pages_est']} стр.), горячих окон {s['hot_submitted']}")
         except CollectorError as e:
             print(f"[crawler] коллектор недоступен: {e}")
         except Exception as e:  # цикл не должен умирать
