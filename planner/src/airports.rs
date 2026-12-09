@@ -1,6 +1,7 @@
 //! Справочник аэропортов и автокомплит точек A/B.
 //!
-//! Основа — data/airport_network.json (физические аэропорты: SVO, DME, ICN, …).
+//! Основа — core/airport_network.json (физические аэропорты: SVO, DME, ICN, …; OurAirports,
+//! пересобрать: `python3 scripts/build_airports.py`).
 //! Проект работает на уровне ГОРОДОВ (MOW, SEL, BJS…), таких кодов в сети нет, поэтому
 //! сверху подмешивается курируемый список агломераций с русскими и английскими именами.
 
@@ -74,7 +75,7 @@ pub struct NetworkEntry {
 static NETWORK: OnceLock<IndexMap<String, NetworkEntry>> = OnceLock::new();
 
 pub fn network_path() -> String {
-    std::env::var("AIRPORT_NETWORK_PATH").unwrap_or_else(|_| "data/airport_network.json".into())
+    std::env::var("AIRPORT_NETWORK_PATH").unwrap_or_else(|_| "core/airport_network.json".into())
 }
 
 /// Сеть аэропортов; пусто, если файла нет или он битый (порядок — как в файле).

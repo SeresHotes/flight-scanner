@@ -38,7 +38,6 @@ services:
       - /opt/flights/.env
     environment:
       - PORT=8002
-      - AIRPORT_NETWORK_PATH=/app/data/airport_network.json
     volumes:
       - /opt/flights/data:/app/data:ro
     mem_limit: 1g
