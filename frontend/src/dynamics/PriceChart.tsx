@@ -1,7 +1,8 @@
 import { useEffect, useId, useMemo, useRef, useState } from 'react'
-import { dayLabel, money, pct, snapLabel, type Series } from './data'
+import { dayLabel, money, pct, snapLabel, timeTicks, type Series } from './data'
 
-// График «цена во времени». Ось X — когда смотрели цену (или день вылета — в профиле),
+// График «цена во времени». Ось X — когда смотрели цену (или день вылета — в профиле;
+// при коротком периоде на оси часы),
 // ось Y — цена (или % от первой цены). Разрыв линии — снимок видел день, но подходящих
 // билетов не было. Наведение — вертикаль на ближайшую точку и подсказка со значениями.
 // Форматы: линия, ступеньки (цена держится до следующего снимка), область, точки,
@@ -130,15 +131,17 @@ export function PriceChart({
     const x = (t: number) => pad.l + ((t - t0) / (t1 - t0)) * iw
     const y = (v: number) => pad.t + (1 - (v - v0) / (v1 - v0)) * ih
     const yInv = (py: number) => v0 + (1 - (py - pad.t) / ih) * (v1 - v0)
-    // подписи оси X — по дням, не теснее ~80px (мини — ~70px)
-    const dayMs = 86400e3
-    const days = Math.max(1, (t1 - t0) / dayMs)
-    const every = Math.max(1, Math.ceil(days / Math.max(1, iw / (mini ? 70 : 84))))
-    const xTicks: number[] = []
-    const start = new Date(t0)
-    if (xKind === 'day') start.setUTCHours(0, 0, 0, 0)
-    else start.setHours(0, 0, 0, 0)
-    for (let t = start.getTime() + dayMs; t <= t1; t += dayMs * every) xTicks.push(t)
+    // подписи оси X: день вылета — по дням, не теснее ~80px (мини — ~70px); время
+    // наблюдения — часы, если период короткий (в полночь — дата), иначе дни
+    const xTicks: { t: number; label: string; major: boolean }[] = []
+    if (xKind === 'day') {
+      const dayMs = 86400e3
+      const days = Math.max(1, (t1 - t0) / dayMs)
+      const every = Math.max(1, Math.ceil(days / Math.max(1, iw / (mini ? 70 : 84))))
+      const start = new Date(t0)
+      start.setUTCHours(0, 0, 0, 0)
+      for (let t = start.getTime() + dayMs; t <= t1; t += dayMs * every) xTicks.push({ t, label: dayLabel(new Date(t).toISOString().slice(0, 10)).split(',')[0], major: true })
+    } else xTicks.push(...timeTicks(t0, t1, iw, mini ? 52 : 64))
     // ширина столбика: по самому тесному шагу между точками
     let gap = iw
     for (let i = 1; i < ts.length; i++) gap = Math.min(gap, x(ts[i]) - x(ts[i - 1]))
@@ -189,7 +192,6 @@ export function PriceChart({
   const hoverT = hover !== null ? ts[hover] : null
   const fmtV = (v: number) => (unit === 'pct' ? pct(v) : money(v))
   const fmtTick = (v: number) => (unit === 'pct' ? `${Math.round(v)}%` : mini && v >= 10000 ? `${Math.round(v / 1000)}к` : Math.round(v).toLocaleString('ru-RU'))
-  const fmtX = (t: number) => (xKind === 'day' ? dayLabel(new Date(t).toISOString().slice(0, 10)).split(',')[0] : snapLabel(t, false))
 
   function onMove(e: React.MouseEvent<SVGRectElement>) {
     const rect = (e.currentTarget.ownerSVGElement as SVGSVGElement).getBoundingClientRect()
@@ -259,9 +261,9 @@ export function PriceChart({
               </text>
             </g>
           ))}
-          {xTicks.map((t) => (
-            <text key={t} x={x(t)} y={H - 7} textAnchor="middle" className="dyn-axis">
-              {fmtX(t)}
+          {xTicks.map(({ t, label, major }) => (
+            <text key={t} x={x(t)} y={H - 7} textAnchor="middle" className={major ? 'dyn-axis' : 'dyn-axis minor'}>
+              {label}
             </text>
           ))}
           {hoverT !== null && <line x1={x(hoverT)} x2={x(hoverT)} y1={pad.t} y2={H - pad.b} className="dyn-cross" />}
