@@ -7,7 +7,7 @@ import { addDaysISO, daysBetweenISO, todayISO } from '../lib/dates'
 import { durFmt, plural } from '../lib/format'
 import { RangeSlider } from '../planner/components/RangeSlider'
 import { FORMATS, PriceChart, type ChartFormat, type ChartUnit } from '../dynamics/PriceChart'
-import { CalendarView, GridView, HeatmapView, ProfileView, SingleView, TableView, WeekView } from '../dynamics/Views'
+import { CalendarView, ChangesView, GridView, HeatmapView, ProfileView, SingleView, TableView, WeekView } from '../dynamics/Views'
 import {
   DEFAULT_FILTERS,
   PALETTE,
@@ -34,8 +34,8 @@ import {
 // Отдельная страница «Динамика цены»: два города, дни вылета (до месяца) и фильтры — как
 // менялась цена по снимкам озера (каждая повторная выборка коллектора — снимок).
 // Что считаем: самая низкая цена под фильтры (линия на день вылета) или конкретные рейсы.
-// Вид: один график, рядом, неделя, календарь, тепловая карта, по дням вылета, один день
-// или все сразу; формат графика и шкала (₽ / %) — отдельно. Состояние — в URL.
+// Вид: один график, рядом, неделя, календарь, тепловая карта, таблица, лента изменений,
+// по дням вылета, один день или все сразу; формат графика и шкала (₽ / %) — отдельно. Состояние — в URL.
 
 const MAX_DAYS = 31
 // рейсов на графике разом: до 8 — свои цвета, больше — одна шкала по времени вылета
@@ -58,20 +58,21 @@ const SPANS: [number, string][] = [
 const placeholder = (code: string): AirportOption => ({ code, city: code, label: code })
 
 type Mode = 'min' | 'flight'
-type View = 'overlay' | 'grid' | 'week' | 'calendar' | 'heatmap' | 'table' | 'profile' | 'single' | 'all'
+type View = 'overlay' | 'grid' | 'week' | 'calendar' | 'heatmap' | 'table' | 'changes' | 'profile' | 'single' | 'all'
 
 const VIEWS: [View, string, string][] = [
   ['overlay', 'Один график', 'все дни вылета на одном графике'],
   ['grid', 'Рядом', 'график на каждый день, одна шкала'],
   ['week', 'Неделя', 'дни одной недели и их график'],
   ['calendar', 'Календарь', 'месяц: в клетке цена и её линия'],
-  ['heatmap', 'Тепловая карта', 'день вылета × день наблюдения'],
-  ['table', 'Таблица', 'цены по дням наблюдения и их изменение'],
+  ['heatmap', 'Тепловая карта', 'день вылета × время наблюдения'],
+  ['table', 'Таблица', 'цены по дням, часам или снимкам и их изменение'],
+  ['changes', 'Изменения', 'лента: когда и на сколько менялась цена'],
   ['profile', 'По дням вылета', 'как сдвигался весь профиль цен'],
   ['single', 'Один день', 'крупно один день вылета'],
   ['all', 'Все сразу', 'все виды друг под другом'],
 ]
-const FLIGHT_VIEWS: View[] = ['overlay', 'grid', 'table']
+const FLIGHT_VIEWS: View[] = ['overlay', 'grid', 'table', 'changes']
 const isView = (v: string | null): v is View => VIEWS.some(([k]) => k === v)
 const isFormat = (v: string | null): v is ChartFormat => FORMATS.some(([k]) => k === v)
 
@@ -436,7 +437,7 @@ function Result({
   )
   const effView: View = mode === 'flight' && !FLIGHT_VIEWS.includes(view) ? 'overlay' : view
   // виды без графика: формат и подпись про точки не нужны
-  const chartless = effView === 'table' || effView === 'heatmap'
+  const chartless = effView === 'table' || effView === 'heatmap' || effView === 'changes'
 
   function toggle(fi: number) {
     const m = new Map(effectivePicked)
@@ -631,6 +632,8 @@ function Result({
               <GridView series={series} format={format} unit={unit} />
             ) : effView === 'table' ? (
               <TableView series={series} snapshots={data.snapshots} />
+            ) : effView === 'changes' ? (
+              <ChangesView series={series} />
             ) : (
               <PriceChart series={unit === 'pct' ? toPct(series) : series} format={format} unit={unit} emptyText="Выберите рейс в списке ниже." />
             )
@@ -780,9 +783,11 @@ function MinViews({
           </>
         )
       case 'heatmap':
-        return <HeatmapView series={series} snapshots={snapshots} />
+        return <HeatmapView series={series} snapshots={snapshots} flightLabel={flightLabel} />
       case 'table':
         return <TableView series={series} snapshots={snapshots} flightLabel={flightLabel} />
+      case 'changes':
+        return <ChangesView series={series} flightLabel={flightLabel} />
       case 'profile':
         return <ProfileView series={series} snapshots={snapshots} format={format} unit={unit} />
       case 'single':

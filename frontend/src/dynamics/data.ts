@@ -274,9 +274,8 @@ export function toPct(series: Series[]): Series[] {
   })
 }
 
-// По дням наблюдения (местные дни, как подписи графика): на конец каждого дня —
-// последняя известная цена линии. `seen` — был ли в этот день снимок этой линии;
-// иначе цена перенесена с прошлого снимка. Общая основа тепловой карты и таблицы.
+// Клетки таблицы: на конец интервала наблюдения — последняя известная цена линии.
+// `seen` — был ли в этом интервале снимок этой линии; иначе цена перенесена с прошлого.
 export interface HeatCell {
   v: number | null
   seen: boolean
@@ -288,6 +287,11 @@ export function localDay(t: number): string {
   return `${d.getFullYear()}-${String(d.getMonth() + 1).padStart(2, '0')}-${String(d.getDate()).padStart(2, '0')}`
 }
 
+function localDayStart(day: string): number {
+  const [y, m, d] = day.split('-').map(Number)
+  return new Date(y, m - 1, d).getTime()
+}
+
 function localDayEnd(day: string): number {
   const [y, m, d] = day.split('-').map(Number)
   return new Date(y, m - 1, d + 1).getTime() - 1
@@ -297,22 +301,200 @@ function localDayEnd(day: string): number {
 export function obsDays(snapshots: DynSnapshot[]): string[] {
   if (!snapshots.length) return []
   const out: string[] = []
-  const last = localDay(snapTime(snapshots[snapshots.length - 1]))
-  for (let d = localDay(snapTime(snapshots[0])); d <= last; d = addDays(d, 1)) out.push(d)
+  const ts = snapshots.map(snapTime)
+  const last = localDay(Math.max(...ts))
+  for (let d = localDay(Math.min(...ts)); d <= last; d = addDays(d, 1)) out.push(d)
   return out
 }
 
-// rows[линия][день наблюдения]
-export function heatMatrix(daySeries: Series[], snapshots: DynSnapshot[]): { cols: string[]; rows: HeatCell[][] } {
-  const cols = obsDays(snapshots)
-  const rows = daySeries.map((s) => {
-    const seenDays = new Set(s.points.map((p) => localDay(p.t)))
-    return cols.map((c) => {
-      const p = asOf(s, localDayEnd(c))
-      return { v: p ? p.v : null, seen: seenDays.has(c), fi: p?.fi }
-    })
-  })
+// Моменты наблюдения: файлы одного прохода коллектора (окна дней вылета лежат в разных
+// файлах и пишутся с разницей в секунды-минуты) — один момент. [начало, конец] по снимкам.
+export const MOMENT_GAP = 30 * 60e3
+
+export function moments(snapshots: DynSnapshot[]): [number, number][] {
+  const ts = snapshots.map(snapTime).sort((a, b) => a - b)
+  const out: [number, number][] = []
+  for (const t of ts) {
+    const last = out[out.length - 1]
+    if (last && t - last[1] <= MOMENT_GAP) last[1] = t
+    else out.push([t, t])
+  }
+  return out
+}
+
+// Шаг таблицы: день, 6 или 3 часа, каждый момент наблюдения.
+export type Grain = 'day' | '6h' | '3h' | 'snap'
+export const GRAINS: [Grain, string][] = [
+  ['day', 'по дням'],
+  ['6h', 'по 6 ч'],
+  ['3h', 'по 3 ч'],
+  ['snap', 'каждый снимок'],
+]
+
+export interface Bucket {
+  start: number
+  end: number // цена в клетке — на этот момент
+  label: string
+}
+
+const hh = (t: number) => String(new Date(t).getHours()).padStart(2, '0')
+const hhmm = (t: number) => `${hh(t)}:${String(new Date(t).getMinutes()).padStart(2, '0')}`
+
+export function obsBuckets(snapshots: DynSnapshot[], grain: Grain): Bucket[] {
+  if (!snapshots.length) return []
+  if (grain === 'day') return obsDays(snapshots).map((d) => ({ start: localDayStart(d), end: localDayEnd(d), label: dayLabel(d) }))
+  if (grain === 'snap') return moments(snapshots).map(([a, b]) => ({ start: a, end: b, label: `${dayLabel(localDay(a))} ${hhmm(a)}` }))
+  const h = grain === '6h' ? 6 : 3
+  const out: Bucket[] = []
+  for (const d of obsDays(snapshots)) {
+    const [y, m, dd] = d.split('-').map(Number)
+    for (let k = 0; k < 24; k += h) {
+      const start = new Date(y, m - 1, dd, k).getTime()
+      const end = new Date(y, m - 1, dd, k + h).getTime() - 1
+      out.push({ start, end, label: `${dayLabel(d)} ${String(k).padStart(2, '0')}–${String(k + h).padStart(2, '0')}` })
+    }
+  }
+  return out
+}
+
+// Шаг таблицы по умолчанию: снимков в среднем меньше 1,5 в день — по дням; иначе чем
+// короче история, тем мельче.
+export function autoGrain(snapshots: DynSnapshot[]): Grain {
+  const n = moments(snapshots).length
+  const days = obsDays(snapshots).length
+  if (n < 2 || n / Math.max(1, days) < 1.5) return 'day'
+  if (days <= 7) return 'snap'
+  if (days <= 21) return '6h'
+  return 'day'
+}
+
+// rows[линия][интервал]
+export function heatMatrix(daySeries: Series[], snapshots: DynSnapshot[], grain: Grain = 'day'): { cols: Bucket[]; rows: HeatCell[][] } {
+  const cols = obsBuckets(snapshots, grain)
+  const rows = daySeries.map((s) =>
+    cols.map((c) => {
+      const p = asOf(s, c.end)
+      return { v: p ? p.v : null, seen: s.points.some((q) => q.t >= c.start && q.t <= c.end), fi: p?.fi }
+    }),
+  )
   return { cols, rows }
+}
+
+// ---------------------------------------------------------------- изменения
+
+// Цены в снимках дрожат на рубли-десятки рублей (пересчёт валют): сдвиг меньше NOISE
+// от цены изменением не считается — ни в ленте, ни в таблице, ни в тепловой карте.
+export const NOISE = 0.005
+
+export function same(a: number | null | undefined, b: number | null | undefined): boolean {
+  if (a === null || a === undefined || b === null || b === undefined) return (a ?? null) === (b ?? null)
+  return Math.abs(a - b) <= NOISE * Math.max(a, b)
+}
+
+// Изменение цены линии между соседними снимками (null — подходящих билетов не стало / не было).
+export interface Change {
+  t: number
+  prevT: number
+  s: Series
+  from: number | null
+  to: number | null
+  fi?: number
+  prevFi?: number
+}
+
+export function changes(series: Series[]): Change[] {
+  const out: Change[] = []
+  for (const s of series) {
+    const pts = [...s.points].sort((a, b) => a.t - b.t)
+    // сравниваем с ценой последнего изменения, чтобы мелкая дрожь не копилась незаметно
+    let ref = pts[0]
+    for (const b of pts.slice(1)) {
+      if (same(ref.v, b.v)) continue
+      out.push({ t: b.t, prevT: ref.t, s, from: ref.v, to: b.v, fi: b.fi, prevFi: ref.fi })
+      ref = b
+    }
+  }
+  return out.sort((a, b) => b.t - a.t)
+}
+
+// Отрезки линии во времени: цена держится от снимка до следующего снимка с другой ценой
+// (сдвиг больше NOISE от первой цены отрезка; последний — до `end`). v — последняя цена
+// отрезка, prev — цена предыдущего.
+export interface Seg {
+  t0: number
+  t1: number
+  v: number | null
+  base: number | null // первая цена отрезка: с ней сравниваются следующие
+  prev: number | null | undefined // undefined — отрезок первый
+  fi?: number
+  n: number // сколько снимков подтвердили цену
+}
+
+export function segments(s: Series, end: number): Seg[] {
+  const pts = [...s.points].sort((a, b) => a.t - b.t)
+  const out: Seg[] = []
+  for (const p of pts) {
+    const last = out[out.length - 1]
+    if (last && same(last.base, p.v)) {
+      last.n++
+      last.v = p.v
+      last.fi = p.fi
+      continue
+    }
+    if (last) last.t1 = p.t
+    out.push({ t0: p.t, t1: end, v: p.v, base: p.v, prev: last ? last.v : undefined, fi: p.fi, n: 1 })
+  }
+  if (out.length) out[out.length - 1].t1 = Math.max(end, out[out.length - 1].t0)
+  return out
+}
+
+// Цвет изменения: дешевле — зелёный, дороже — красный, ярче — сильнее (до ±10%).
+export function changeColor(from: number | null | undefined, to: number | null): string {
+  if (from === undefined || from === null || to === null || same(from, to)) return '#232a37'
+  const r = Math.min(1, Math.abs(to / from - 1) / 0.1)
+  const t = 0.35 + 0.65 * r
+  return to < from ? mix('#232a37', '#2fd39a', t) : mix('#232a37', '#f0614f', t)
+}
+
+// ---------------------------------------------------------------- ось времени
+
+// Подписи оси времени: часы (1–12 ч), если помещаются не теснее minPx, иначе дни.
+// В полночь — дата (major).
+export function timeTicks(t0: number, t1: number, px: number, minPx: number): { t: number; label: string; major: boolean }[] {
+  const span = t1 - t0
+  if (span <= 0 || px <= 0) return []
+  const need = (minPx * span) / px
+  const H = 3600e3
+  const hstep = [1, 2, 3, 6, 12].find((h) => h * H >= need)
+  const out: { t: number; label: string; major: boolean }[] = []
+  if (hstep) {
+    const d = new Date(t0)
+    d.setMinutes(0, 0, 0)
+    for (let t = d.getTime(); t <= t1; t += H) {
+      const h = new Date(t).getHours()
+      if (t < t0 || h % hstep) continue
+      out.push({ t, label: h === 0 ? snapLabel(t, false) : `${hh(t)}:00`, major: h === 0 })
+    }
+    return out
+  }
+  const every = Math.max(1, Math.ceil(need / (24 * H)))
+  const d = new Date(t0)
+  for (let i = 1; ; i++) {
+    const t = new Date(d.getFullYear(), d.getMonth(), d.getDate() + i).getTime()
+    if (t > t1) break
+    if ((i - 1) % every === 0) out.push({ t, label: snapLabel(t, false), major: true })
+  }
+  return out
+}
+
+// «3 ч назад», «вчера», «5 дн. назад».
+export function ago(t: number, now = Date.now()): string {
+  const m = Math.round((now - t) / 60e3)
+  if (m < 60) return m <= 1 ? 'только что' : `${m} мин назад`
+  const h = Math.round(m / 60)
+  if (h < 24) return `${h} ч назад`
+  const d = Math.round(h / 24)
+  return d === 1 ? 'вчера' : `${d} дн. назад`
 }
 
 // ---------------------------------------------------------------- подписи
