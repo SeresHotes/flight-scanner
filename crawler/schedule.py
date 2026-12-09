@@ -200,3 +200,27 @@ def _item(city: str, run: List[Tuple[int, str]], days: List[str], density: Optio
     reason = "missing" if all(r == "missing" for _, r in run) else run[0][1]
     return Item(city, days[first], first, reason, day_to=days[last] if last != first else None,
                 days=len(run), est_pages=estimate_pages(density, len(run)), rank=rank)
+
+
+def hot_requests(routes: Sequence[Tuple[str, str]], *, today: date, horizon_days: int,
+                 window_days: int, max_pages: int,
+                 queued: Iterable[Tuple[str, str]] = ()) -> List[Dict[str, Any]]:
+    """Запросы горячих направлений: серия X→Y на [сегодня, сегодня + horizon_days] окнами
+    по window_days дней. Направление, у которого что-то уже стоит в очереди, пропускается
+    (предыдущее обновление ещё не доехало). Свежесть решает коллектор (ttl при подаче)."""
+    busy = set(queued)
+    window_days = max(1, window_days)
+    out: List[Dict[str, Any]] = []
+    for origin, destination in routes:
+        if (origin, destination) in busy:
+            continue
+        offset = 0
+        while offset <= horizon_days:
+            last = min(horizon_days, offset + window_days - 1)
+            item = {"origin": origin, "destination": destination,
+                    "day": (today + timedelta(days=offset)).isoformat(), "max_pages": max_pages}
+            if last > offset:
+                item["day_to"] = (today + timedelta(days=last)).isoformat()
+            out.append(item)
+            offset = last + 1
+    return out

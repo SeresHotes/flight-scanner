@@ -22,6 +22,20 @@ services:
       - collector
     restart: unless-stopped
 
+  dynamics:
+    image: flights-planner:local
+    command: ["flights-dynamics"]
+    env_file:
+      - ../.env
+    environment:
+      - PORT=8002
+      - LAKE_LOCAL_ROOT=/app/data/lake
+    volumes:
+      - ../data:/app/data:ro
+    depends_on:
+      - planner
+    restart: unless-stopped
+
   collector:
     build:
       context: ..
@@ -58,6 +72,7 @@ services:
       - "443:443"
     depends_on:
       - planner
+      - dynamics
     restart: unless-stopped
     volumes:
       - caddy-data:/data

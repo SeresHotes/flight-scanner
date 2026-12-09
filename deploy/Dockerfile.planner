@@ -12,7 +12,7 @@ RUN apt-get update && apt-get install -y --no-install-recommends gcc libc6-dev p
     && rm -rf /var/lib/apt/lists/*
 COPY planner/Cargo.toml planner/Cargo.lock ./
 COPY planner/src ./src
-RUN cargo build --release --locked && strip target/release/flights-planner
+RUN cargo build --release --locked && strip target/release/flights-planner target/release/flights-dynamics
 
 # ---- рантайм ----------------------------------------------------------------
 FROM debian:bookworm-slim
@@ -23,6 +23,8 @@ RUN apt-get update && apt-get install -y --no-install-recommends ca-certificates
     && rm -rf /var/lib/apt/lists/*
 
 COPY --from=build /src/target/release/flights-planner /usr/local/bin/flights-planner
+# Отдельный сервис динамики цен (тот же образ, другой процесс: compose-сервис dynamics).
+COPY --from=build /src/target/release/flights-dynamics /usr/local/bin/flights-dynamics
 # Статичные справочники планировщика (имена городов, координаты для переезда к соседу).
 COPY core/geo.json core/city_names.json ./core/
 # Прод-compose едет вместе с образом: run.sh на VM достаёт его отсюда при каждом

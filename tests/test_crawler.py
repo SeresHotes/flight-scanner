@@ -14,7 +14,7 @@ from collector.store import LocalStore
 from core.collector_client import CollectorClient
 from crawler import main as crawler_main
 from crawler.config import Settings
-from crawler.schedule import merge_cities, sweep
+from crawler.schedule import hot_requests, merge_cities, sweep
 from tests.test_collector_engine import Source
 
 NOW = datetime(2026, 9, 28, 12, 0, tzinfo=timezone.utc)
@@ -162,3 +162,47 @@ def test_pass_progress_by_estimated_pages():
     _, s = sweep(["MOW", "VDY"], cov, today=TODAY, horizon_days=1, pass_started=PASS)
     assert s["pass_progress"] == 0.75
     assert 0.5 < s["pass_progress_pages"] < 0.51 and s["pass_pages_est"] == 40
+
+
+def test_hot_routes_parse_and_windows():
+    s = Settings(collector_url="http://x")
+    assert Settings.__dataclass_fields__["hot_routes"].default_factory() == []
+    from crawler.config import _routes
+    assert _routes(" mow-evn, EVN-MOW ,bad,X-X,") == [("MOW", "EVN"), ("EVN", "MOW")]
+    items = hot_requests([("MOW", "EVN"), ("EVN", "MOW")], today=TODAY, horizon_days=65,
+                         window_days=30, max_pages=7, queued={("EVN", "MOW")})
+    # горизонт 0..65 = 66 дней: окна 30 + 30 + 6; EVN→MOW уже в очереди — пропущен
+    assert [(i["origin"], i["destination"], i["day"], i.get("day_to")) for i in items] == [
+        ("MOW", "EVN", "2026-09-28", "2026-10-27"),
+        ("MOW", "EVN", "2026-10-28", "2026-11-26"),
+        ("MOW", "EVN", "2026-11-27", "2026-12-02")]
+    assert all(i["max_pages"] == 7 for i in items)
+    assert s.hot_hours == 3
+
+
+def test_tick_submits_hot_routes_once_per_ttl(tmp_path):
+    csettings = CollectorSettings(db_path=":memory:", lake_local_root=str(tmp_path / "lake"),
+                                  s3_bucket=None, rate_per_minute=100_000)
+    source = Source({("MOW", "EVN"): [2], ("MOW", ""): [1]})
+    engine = Engine(csettings, LocalStore(csettings.lake_local_root), Index(":memory:"), page_fn=source)
+    settings = Settings(collector_url="http://testserver", seeds=["MOW"], horizon_days=1,
+                        queue_target=3, max_pages=5, window_tickets=0,
+                        hot_routes=[("MOW", "EVN")], hot_hours=3, hot_window_days=30)
+    with TestClient(create_app(engine)) as c:
+        client = CollectorClient("http://testserver", http=c, poll_wait=1)
+        start = datetime.now(timezone.utc) - timedelta(minutes=1)
+        s = crawler_main.tick(client, settings, today=TODAY, now=start)
+        assert s["hot_submitted"] == 1
+        for _ in range(100):
+            if (("MOW", "EVN"), 0) in source.calls:
+                break
+            time.sleep(0.05)
+        _wait_series(c, 4)
+        fetched = len([k for k in source.calls if k[0] == ("MOW", "EVN")])
+        assert fetched >= 1
+        # следующий тик: окно свежее (ttl 3 ч) — коллектор не идёт в источник повторно
+        crawler_main.tick(client, settings, today=TODAY, now=start + timedelta(minutes=2))
+        time.sleep(0.3)
+        assert len([k for k in source.calls if k[0] == ("MOW", "EVN")]) == fetched
+        files = list((tmp_path / "lake").rglob("MOW-EVN__*.parquet"))
+        assert files, "серия X→Y легла в озеро"

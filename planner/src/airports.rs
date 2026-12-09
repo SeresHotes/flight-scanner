@@ -51,6 +51,8 @@ pub const CITY_CODES: &[(&str, &str, &str, &str)] = &[
     ("NHA", "Нячанг", "Nha Trang", "VN"),
     ("RTW", "Саратов", "Saratov", "RU"),
     ("BSZ", "Бишкек", "Bishkek", "KG"),
+    ("EVN", "Ереван", "Yerevan", "AM"),
+    ("TBS", "Тбилиси", "Tbilisi", "GE"),
 ];
 
 pub fn city_by_code(code: &str) -> Option<&'static (&'static str, &'static str, &'static str, &'static str)> {
@@ -153,8 +155,43 @@ pub fn search_airports(q: &str, limit: usize) -> Vec<AirportOption> {
     for (code, entry) in exact.into_iter().chain(prefix).chain(contains) {
         results.push(airport_option(code, entry));
     }
+    if net.is_empty() {
+        // Без data/airport_network.json (отдельный сервис динамики) — города из
+        // core/city_names.json: коды городов, с ними и работает озеро.
+        results.extend(search_city_names(&qu, &ql, &used));
+    }
     results.truncate(limit);
     results
+}
+
+/// Поиск по core/city_names.json ({код: [имя, ISO2]}): точный код, начало кода, начало слова имени.
+fn search_city_names(qu: &str, ql: &str, used: &[&str]) -> Vec<AirportOption> {
+    let names = crate::segments::city_names();
+    let mut codes: Vec<&String> = names.keys().collect();
+    codes.sort();
+    let (mut exact, mut prefix, mut contains) = (Vec::new(), Vec::new(), Vec::new());
+    for code in codes {
+        if used.contains(&code.as_str()) {
+            continue;
+        }
+        let (name, _) = &names[code];
+        if code == qu {
+            exact.push(code);
+        } else if code.starts_with(qu) {
+            prefix.push(code);
+        } else if matches_word_start(&name.to_lowercase(), ql) {
+            contains.push(code);
+        }
+    }
+    exact
+        .into_iter()
+        .chain(prefix)
+        .chain(contains)
+        .map(|code| {
+            let (name, iso) = &names[code];
+            AirportOption { code: code.clone(), city: name.clone(), country: iso.clone(), flag: flag_emoji(iso), label: format!("{name} ({code})") }
+        })
+        .collect()
 }
 
 #[cfg(test)]

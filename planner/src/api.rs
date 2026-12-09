@@ -285,6 +285,11 @@ struct DynamicsParams {
 
 /// История цен направления по снимкам озера (`dynamics`): рейсы и цены «рейс × снимок».
 async fn dynamics(State(app): State<Arc<AppState>>, Query(p): Query<DynamicsParams>) -> Json<Value> {
+    dynamics_response(p, app.db_path.clone()).await
+}
+
+/// Общая часть ручки динамики — и у планировщика, и у отдельного сервиса `flights-dynamics`.
+async fn dynamics_response(p: DynamicsParams, db_path: String) -> Json<Value> {
     use crate::dynamics::{DynamicsQuery, DEFAULT_HISTORY_DAYS, MAX_DAYS, MAX_HISTORY_DAYS};
     let origin = p.origin.trim().to_uppercase();
     let destination = p.destination.trim().to_uppercase();
@@ -301,13 +306,28 @@ async fn dynamics(State(app): State<Arc<AppState>>, Query(p): Query<DynamicsPara
     }
     let history_days = p.history.unwrap_or(DEFAULT_HISTORY_DAYS).clamp(1, MAX_HISTORY_DAYS);
     let out = tokio::task::spawn_blocking(move || {
-        // серии озера лежат по городу вылета: аэропорт → его город (по накопленным котировкам)
-        let origin_city = crate::lakestore::airport_city_map(&app.db_path).get(&origin).cloned().unwrap_or_else(|| origin.clone());
+        // серии озера лежат по городу вылета: аэропорт → его город (по складу билетов, без
+        // склада — по справочнику core/geo.json)
+        let origin_city = crate::lakestore::airport_city_map(&db_path)
+            .get(&origin)
+            .cloned()
+            .or_else(|| crate::nearby::geo().airports.get(&origin).map(|a| a.2.clone()))
+            .unwrap_or_else(|| origin.clone());
         crate::dynamics::handle(DynamicsQuery { origin, origin_city, destination, from, to, history_days })
     })
     .await
     .unwrap_or_else(|e| json!({"error": e.to_string()}));
     Json(out)
+}
+
+/// Здоровье отдельного сервиса динамики: озеро подключено или нет.
+async fn dynamics_health() -> Json<Value> {
+    let lake = crate::lakesync::lake_from_env().is_some();
+    Json(json!({"status": "ok", "service": "dynamics", "lake": lake, "process": process_memory()}))
+}
+
+async fn dynamics_standalone(Query(p): Query<DynamicsParams>) -> Json<Value> {
+    dynamics_response(p, crate::hot::default_db()).await
 }
 
 // -------------------------------- rescue -------------------------------------
@@ -645,11 +665,26 @@ fn is_local_origin(origin: &HeaderValue) -> bool {
     (host == "localhost" || host == "127.0.0.1") && port.map(|p| !p.is_empty() && p.chars().all(|c| c.is_ascii_digit())).unwrap_or(true)
 }
 
-pub fn router(app: Arc<AppState>) -> Router {
-    let cors = CorsLayer::new()
+fn cors() -> CorsLayer {
+    CorsLayer::new()
         .allow_origin(AllowOrigin::predicate(|origin, _| is_local_origin(origin)))
         .allow_methods(tower_http::cors::Any)
-        .allow_headers(tower_http::cors::Any);
+        .allow_headers(tower_http::cors::Any)
+}
+
+/// Отдельный сервис динамики (`flights-dynamics`): только история цен и автокомплит —
+/// без склада билетов, джоб и коллектора. Читает озеро сам (S3_* или LAKE_LOCAL_ROOT).
+pub fn dynamics_router() -> Router {
+    Router::new()
+        .route("/api/health", get(dynamics_health))
+        .route("/api/airports", get(airports))
+        .route("/api/dynamics", get(dynamics_standalone))
+        .layer(CompressionLayer::new().gzip(true).compress_when(SizeAbove::new(1024)))
+        .layer(cors())
+}
+
+pub fn router(app: Arc<AppState>) -> Router {
+    let cors = cors();
     Router::new()
         .route("/api/health", get(health))
         .route("/api/airports", get(airports))

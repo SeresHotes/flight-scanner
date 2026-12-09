@@ -28,6 +28,22 @@ services:
     memswap_limit: ${PLANNER_MEM_LIMIT:-10g}
     restart: always
 
+  # Динамика цен (/api/dynamics, /api/airports): отдельный процесс из образа планировщика —
+  # читает озеро сам (S3_* из .env), склада и джоб у него нет; падение или память
+  # планировщика его не задевают.
+  dynamics:
+    image: ${PLANNER_IMAGE}
+    command: ["flights-dynamics"]
+    env_file:
+      - /opt/flights/.env
+    environment:
+      - PORT=8002
+      - AIRPORT_NETWORK_PATH=/app/data/airport_network.json
+    volumes:
+      - /opt/flights/data:/app/data:ro
+    mem_limit: 1g
+    restart: always
+
   # Коллектор: очередь к GraphQL, лимит ручки, Parquet-озеро в Object Storage.
   collector:
     image: ${COLLECTOR_IMAGE}
@@ -60,6 +76,7 @@ services:
       - "443:443"
     depends_on:
       - planner
+      - dynamics
     restart: always
     volumes:
       - caddy-data:/data

@@ -7,8 +7,13 @@
 {$SITE_DOMAIN} {
 	encode zstd gzip
 
-	# API — на контейнер planner (имя сервиса в compose-сети). reverse_proxy сохраняет путь,
-	# бэкенд ждёт префикс /api (роуты объявлены как /api/...), поэтому не стрипаем.
+	# Динамика цен — отдельный сервис flights-dynamics (контейнер dynamics, тот же контракт).
+	handle /api/dynamics {
+		reverse_proxy dynamics:8002
+	}
+
+	# Остальной API — на контейнер planner (имя сервиса в compose-сети). reverse_proxy сохраняет
+	# путь, бэкенд ждёт префикс /api (роуты объявлены как /api/...), поэтому не стрипаем.
 	handle /api/* {
 		reverse_proxy planner:8000
 	}
