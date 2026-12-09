@@ -2,6 +2,13 @@
 
 ## [Unreleased]
 
+### 🛫 Справочник аэропортов — в репозитории
+
+- `core/airport_network.json` (9 054 аэропорта с IATA, 733 КБ): только поля автокомплита
+  (name, municipality, country) из OurAirports; пересборка — `scripts/build_airports.py`
+  без зависимостей. Планировщик и `flights-dynamics` берут его по умолчанию, файл едет в образе;
+  прежний `data/airport_network.json` из сида S3 и `build_airport_network.py` (HuggingFace) не нужны.
+
 ### 📈 Динамика цен — отдельный сервис; горячие направления
 
 - Бинарник `flights-dynamics` (тот же крейт и образ): `/api/dynamics`, `/api/airports`,

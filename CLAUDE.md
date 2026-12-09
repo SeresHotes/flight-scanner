@@ -52,7 +52,8 @@
   и ручка `GET /api/dynamics?origin&destination&from&to&history` (`planner/src/dynamics.rs`).
   С 09.12.2026 её обслуживает отдельный процесс `flights-dynamics` (`planner/src/bin/flights-dynamics.rs`,
   `api::dynamics_router`, порт 8002): без склада, джоб и коллектора, аэропорт → город — по
-  `core/geo.json`, автокомплит без `airport_network.json` — по `core/city_names.json`. Так
+  `core/geo.json`, автокомплит — по `core/airport_network.json` (в репозитории с 09.12.2026,
+  OurAirports, `scripts/build_airports.py`; без файла — по `core/city_names.json`). Так
   динамику можно поднять отдельно от планировщика (домашний сервер владельца: коллектор +
   краулер + динамика + та же статика, страницы планировщика там не работают). У планировщика
   ручка осталась (совместимость). Горячие направления краулера (`CRAWL_HOT_ROUTES`,

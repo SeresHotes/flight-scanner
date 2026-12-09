@@ -4,7 +4,7 @@
 //! Склада билетов, джоб и коллектора у него нет: история читается из озера напрямую
 //! (S3_* или LAKE_LOCAL_ROOT, `lakesync::lake_from_env`), справочники — CITY_NAMES_PATH
 //! (core/city_names.json), GEO_PATH (core/geo.json: аэропорт → город),
-//! AIRPORT_NETWORK_PATH (необязателен: без него автокомплит — по городам).
+//! AIRPORT_NETWORK_PATH (core/airport_network.json; без файла автокомплит — по городам).
 //! Планировщику (тяжёлому, с 10 ГБ склада) он не мешает и без него работает.
 
 use flights_planner::api::dynamics_router;

@@ -14,7 +14,7 @@ React (Vite, :5173) ──POST /api/plan/run──> planner, Rust/axum (:8000) �
 в `.env` (нужен коллектору или планировщику в прямом режиме; страницы готовых
 джоб отдаются и без него). Планировщик читает `.env` из текущего каталога, поэтому
 запускать его удобно из корня репозитория: `core/geo.json`, `core/city_names.json`
-и `data/airport_network.json` берутся по относительным путям (переопределяются
+и `core/airport_network.json` берутся по относительным путям (переопределяются
 `GEO_PATH`, `CITY_NAMES_PATH`, `AIRPORT_NETWORK_PATH`; БД — `FLIGHT_DB`, порт — `PORT`).
 
 ```sh
@@ -41,8 +41,8 @@ PYTHONPATH=. poetry run pytest -q
 - `GET  /api/plan/jobs/{id}/routes?offset&limit&combos=` — страница маршрутов с полными сегментами.
 - `POST /api/jobs/rescue` — сброс зависших джоб.
 
-Справочник аэропортов `data/airport_network.json` строится `build_airport_network.py`
-(нужен `datasets`, офлайн). Проверить источник руками: `scripts/fetch_tickets.py MOW SEL 2026-10-15`.
+Справочник аэропортов `core/airport_network.json` (в репозитории, OurAirports) пересобирается
+`python3 scripts/build_airports.py` (только стандартная библиотека; качает airports.csv). Проверить источник руками: `scripts/fetch_tickets.py MOW SEL 2026-10-15`.
 
 ## Фронтенд (React)
 

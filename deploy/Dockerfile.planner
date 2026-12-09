@@ -26,13 +26,13 @@ COPY --from=build /src/target/release/flights-planner /usr/local/bin/flights-pla
 # Отдельный сервис динамики цен (тот же образ, другой процесс: compose-сервис dynamics).
 COPY --from=build /src/target/release/flights-dynamics /usr/local/bin/flights-dynamics
 # Статичные справочники планировщика (имена городов, координаты для переезда к соседу).
-COPY core/geo.json core/city_names.json ./core/
+COPY core/geo.json core/city_names.json core/airport_network.json ./core/
 # Прод-compose едет вместе с образом: run.sh на VM достаёт его отсюда при каждом
 # обновлении, поэтому состав контейнеров меняется обычным деплоем (без cloud-init).
 COPY deploy/compose.prod.yml ./deploy/compose.prod.yml
 
-# Всё горячее состояние — на смонтированном томе /app/data (plan_jobs/ + plan_flights/ +
-# data/airport_network.json для автокомплита). Пути совпадают с дефолтами (cwd=/app).
+# Всё горячее состояние — на смонтированном томе /app/data (plan_jobs/ + plan_flights/;
+# справочник аэропортов для автокомплита — core/airport_network.json в образе). Пути совпадают с дефолтами (cwd=/app).
 ENV FLIGHT_DB=/app/data/flights.db \
     PORT=8000
 
