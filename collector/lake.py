@@ -214,6 +214,29 @@ class LakeWriter:
         with self.store.open_input_file(file_key) as f:
             return f.read()
 
+    def read_compact_table(self, file_key: str, series_id: int, day: str) -> pa.Table:
+        """Строки серии из склеенного файла (collector/compact.py): row group'ы, чья статистика
+        дня вылета задевает day, отфильтрованные по series_id. id серии не меняется между
+        перезапросами, поэтому в файле могут быть строки нескольких её снимков — берём последний
+        (индекс указывает на файл, где лежит последний)."""
+        import pyarrow.compute as pc
+        with self.store.open_input_file(file_key) as f:
+            pf = pq.ParquetFile(f)
+            col = pf.schema_arrow.get_field_index("search_date")
+            parts = []
+            for rg in range(pf.num_row_groups):
+                st = pf.metadata.row_group(rg).column(col).statistics
+                if st is not None and st.has_min_max and not (st.min <= day <= st.max):
+                    continue
+                t = pf.read_row_group(rg)
+                parts.append(t.filter(pc.equal(t["series_id"], series_id)))
+        if not parts:
+            return SCHEMA.empty_table()
+        t = pa.concat_tables(parts).replace_schema_metadata(None)
+        if t.num_rows:
+            t = t.filter(pc.equal(t["observed_at"], pc.max(t["observed_at"])))
+        return t
+
     def read_table(self, file_key: str, row_group: int = 0) -> pa.Table:
         with self.store.open_input_file(file_key) as f:
             return read_series_table(f, row_group)

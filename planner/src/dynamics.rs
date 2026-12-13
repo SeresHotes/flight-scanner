@@ -10,7 +10,15 @@
 //! нужные колонки и row group'ы (в файле окна row group на день): футер — запросом хвоста,
 //! колонки — Range-запросами (ссылка и пересадки — самые тяжёлые колонки — не качаются).
 //! Нужные колонки файла не меняются (уплотнение коллектора зануляет только `link`, её динамика
-//! не читает), поэтому выжимка файла под направление кэшируется.
+//! не читает), поэтому выжимка файла под направление кэшируется. Строки читаются с фильтром по
+//! прилёту (Parquet RowFilter): у Москвы под направление подходит ~2% строк, остальные колонки
+//! (JSON плеч и цепочки) у прочих не разбираются.
+//!
+//! Через двое суток коллектор склеивает обычные файлы дня загрузки и города в один
+//! `tickets/fetched=<день>/origin=X/X.compact.parquet` (collector/compact.py): строки всех
+//! снимков с колонкой `observed_at` = момент снимка, а список снимков (момент, направление,
+//! окно дней — как в именах исходных файлов) — в метаданных файла `flights.compact`. Из такого
+//! файла получается столько же снимков, сколько было исходных файлов под запрос.
 //!
 //! Запрос идёт в фоне: ручка сразу отвечает `{pending, done, total}`, фронт опрашивает её
 //! теми же параметрами, пока не придёт результат (кэш ответа — 10 минут).
@@ -24,14 +32,16 @@ use std::time::{Duration, Instant};
 
 use bytes::Bytes;
 use chrono::{NaiveDate, Utc};
-use parquet::arrow::arrow_reader::{ArrowReaderMetadata, ArrowReaderOptions, ParquetRecordBatchReaderBuilder};
+use arrow::array::{BooleanArray, RecordBatch};
+use parquet::arrow::arrow_reader::{ArrowPredicateFn, ArrowReaderMetadata, ArrowReaderOptions, ParquetRecordBatchReaderBuilder, RowFilter};
 use parquet::arrow::ProjectionMask;
 use parquet::errors::ParquetError;
 use parquet::file::metadata::{ParquetMetaData, ParquetMetaDataReader};
 use parquet::file::reader::{ChunkReader, Length};
-use serde::Serialize;
+use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 
+use crate::flightcols::str_col;
 use crate::lakestore::{parse_file_key, read_lake_parquet, FileMeta, LakeCols};
 use crate::lakesync::{lake_from_env, Lake};
 use crate::segments::{booking_link, city_info};
@@ -56,6 +66,14 @@ const RANGE_GAP: u64 = 16 * 1024;
 const COLUMNS: [&str; 16] = [
     "search_date", "origin", "destination", "origin_airport", "destination_airport", "departure_at", "arrival_at", "duration", "transfers", "airline", "flight_number", "price", "chain_json", "legs_json", "baggage_known", "baggage_included",
 ];
+
+/// Суффикс склеенного файла и ключ его метаданных (collector/compact.py).
+const COMPACT_SUFFIX: &str = ".compact.parquet";
+const COMPACT_META: &str = "flights.compact";
+/// На сколько потоков делится разбор склеенного файла.
+const PAR_PARTS: usize = 6;
+/// Папка общего склеенного файла мелких городов дня.
+const COMPACT_SMALL: &str = "_small";
 
 fn lake() -> Option<Arc<dyn Lake>> {
     static LAKE: OnceLock<Option<Arc<dyn Lake>>> = OnceLock::new();
@@ -113,7 +131,7 @@ pub struct FileRows {
     observed: i64,
     days: Vec<NaiveDate>,
     /// (день вылета, ключ рейса, рейс, цена, багаж: 1 включён, 0 нет, -1 неизвестно).
-    rows: Vec<(NaiveDate, String, Arc<Flight>, f64, i8)>,
+    rows: Vec<Row>,
 }
 
 fn up(s: Option<&str>) -> String {
@@ -129,11 +147,22 @@ fn leg_label(carrier: Option<&str>, number: Option<&str>) -> String {
     if c.is_empty() || n.starts_with(c) { n.to_string() } else { format!("{c} {n}") }
 }
 
+type Row = (NaiveDate, String, Arc<Flight>, f64, i8);
+
 /// Строки файла под направление (дни — все, что есть в файле).
 fn rows_of(origin: &str, origin_city: &str, destination: &str, meta: &FileMeta, cols: &LakeCols) -> FileRows {
+    let rows = rows_where(origin, origin_city, destination, cols, 0..cols.n, |_| true).into_iter().map(|(_, row)| row).collect();
+    FileRows { observed: meta.observed.timestamp(), days: meta.days(), rows }
+}
+
+/// Строки под направление среди тех, что пропускает `keep` (номер строки → брать ли).
+fn rows_where(origin: &str, origin_city: &str, destination: &str, cols: &LakeCols, range: std::ops::Range<usize>, keep: impl Fn(usize) -> bool) -> Vec<(usize, Row)> {
     let mut rows = Vec::new();
     let origin_is_city = origin == origin_city;
-    for r in 0..cols.n {
+    for r in range {
+        if !keep(r) {
+            continue;
+        }
         let Some(day) = cols.dep_day(r) else { continue };
         let t = cols.ticket(r);
         let (Some(price), Some(dep)) = (t.price, t.departure_at.clone().filter(|s| !s.is_empty())) else { continue };
@@ -170,14 +199,84 @@ fn rows_of(origin: &str, origin_city: &str, destination: &str, meta: &FileMeta, 
             destination_airport: t.destination_airport.clone(),
             link,
         };
-        rows.push((day, key, Arc::new(flight), price, bag));
+        rows.push((r, (day, key, Arc::new(flight), price, bag)));
     }
-    FileRows { observed: meta.observed.timestamp(), days: meta.days(), rows }
+    rows
+}
+
+/// Снимок в метаданных склеенного файла.
+#[derive(Debug, Deserialize)]
+struct CompactSnap {
+    at: String,
+    /// Город (папка) снимка; в общем файле мелких городов — разные.
+    #[serde(default)]
+    origin: Option<String>,
+    destination: Option<String>,
+    day: String,
+    day_to: String,
+}
+
+#[derive(Debug, Deserialize)]
+struct CompactMeta {
+    snapshots: Vec<CompactSnap>,
+}
+
+/// Город склеенного файла `tickets/fetched=<день>/origin=X/X.compact.parquet`.
+pub fn compact_origin(key: &str) -> Option<&str> {
+    let parts: Vec<&str> = key.split('/').collect();
+    let [prefix, fetched, dir, name] = parts[..] else { return None };
+    let city = dir.strip_prefix("origin=")?;
+    (prefix == "tickets" && fetched.starts_with("fetched=") && name.strip_suffix(COMPACT_SUFFIX) == Some(city)).then_some(city)
+}
+
+/// Снимки склеенного файла под запрос — как если бы это были исходные файлы: снимки города
+/// запроса с тем же направлением (или ANY) и окном, задевающим [from, to]. Момент снимка →
+/// дни вылета (снимки одного момента, X-ANY и X-Y одной секунды, — один, как в assemble).
+fn compact_select(q: &DynamicsQuery, meta: &str) -> Result<BTreeMap<String, Vec<NaiveDate>>, String> {
+    let meta: CompactMeta = serde_json::from_str(meta).map_err(|e| format!("метаданные склейки: {e}"))?;
+    let date = |s: &str| NaiveDate::parse_from_str(s, "%Y-%m-%d").map_err(|e| format!("день {s}: {e}"));
+    let mut by_at: BTreeMap<String, Vec<NaiveDate>> = BTreeMap::new();
+    for sn in meta.snapshots {
+        let (day, day_to) = (date(&sn.day)?, date(&sn.day_to)?);
+        let origin_ok = sn.origin.as_deref().map(|o| o == q.origin_city).unwrap_or(true);
+        if origin_ok && sn.destination.as_deref().map(|d| d == q.destination).unwrap_or(true) && day <= q.to && day_to >= q.from {
+            by_at.entry(sn.at).or_default().extend(day.iter_days().take_while(|d| *d <= day_to));
+        }
+    }
+    Ok(by_at)
+}
+
+/// Выжимки снимков склеенного файла (`compact_select`); строки снимка — по `observed_at`
+/// (строки чужого города той же секунды отсеет проверка вылета в `rows_where`). Строки
+/// разбираются в несколько потоков: файл один, а исходных было сотни (их читали параллельно).
+fn compact_rows(q: &DynamicsQuery, cols: &LakeCols, observed: &[Option<String>], meta: &str) -> Result<Vec<Arc<FileRows>>, String> {
+    let by_at = compact_select(q, meta)?;
+    let ix: HashMap<&str, usize> = by_at.keys().enumerate().map(|(i, at)| (at.as_str(), i)).collect();
+    let mut out: Vec<FileRows> = Vec::with_capacity(by_at.len());
+    for (at, days) in &by_at {
+        let observed = chrono::DateTime::parse_from_rfc3339(at).map_err(|e| format!("момент {at}: {e}"))?.timestamp();
+        let mut days = days.clone();
+        days.sort();
+        days.dedup();
+        out.push(FileRows { observed, days, rows: Vec::new() });
+    }
+    let snap_of = |r: usize| observed.get(r).and_then(|o| o.as_deref()).and_then(|o| ix.get(o).copied());
+    let step = cols.n.div_ceil(PAR_PARTS).max(1);
+    let parts: Vec<Vec<(usize, Row)>> = std::thread::scope(|s| {
+        let snap_of = &snap_of;
+        let handles: Vec<_> = (0..cols.n).step_by(step).map(|lo| s.spawn(move || rows_where(&q.origin, &q.origin_city, &q.destination, cols, lo..(lo + step).min(cols.n), |r| snap_of(r).is_some()))).collect();
+        handles.into_iter().map(|h| h.join().unwrap()).collect()
+    });
+    for (r, row) in parts.into_iter().flatten() {
+        out[snap_of(r).unwrap()].rows.push(row);
+    }
+    Ok(out.into_iter().map(Arc::new).collect())
 }
 
 // ---------------------------------------------------------------- чтение по частям
 
 /// Файл, от которого скачаны только некоторые диапазоны байт.
+#[derive(Clone)]
 struct Sparse {
     len: u64,
     parts: Vec<(u64, Bytes)>,
@@ -234,6 +333,16 @@ impl ChunkReader for Sparse {
     }
 }
 
+/// Можно ли пропустить row group по статистике города вылета (общий склеенный файл).
+fn row_group_other_city(meta: &ParquetMetaData, rg: usize, origin_col: Option<usize>, city: &str) -> bool {
+    let Some(c) = origin_col else { return false };
+    let Some(st) = meta.row_group(rg).column(c).statistics() else { return false };
+    match (st.min_bytes_opt(), st.max_bytes_opt()) {
+        (Some(lo), Some(hi)) => hi < city.as_bytes() || lo > city.as_bytes(),
+        _ => false,
+    }
+}
+
 /// Можно ли пропустить row group по статистике дня вылета.
 fn row_group_outside(meta: &ParquetMetaData, rg: usize, day_col: Option<usize>, from: NaiveDate, to: NaiveDate) -> bool {
     let Some(c) = day_col else { return false };
@@ -245,24 +354,68 @@ fn row_group_outside(meta: &ParquetMetaData, rg: usize, day_col: Option<usize>, 
     }
 }
 
+/// Прочитанное из файла: колонки; для склеенного — ещё момент снимка по строкам и метаданные.
+struct Projected {
+    cols: LakeCols,
+    observed: Vec<Option<String>>,
+    compact_meta: Option<String>,
+}
+
+impl Projected {
+    fn plain(cols: LakeCols) -> Projected {
+        Projected { cols, observed: Vec::new(), compact_meta: None }
+    }
+}
+
 /// Нужные колонки нужных row group'ов файла: хвост → метаданные → Range по колонкам.
 /// Любая неожиданность — файл целиком (`read_lake_parquet`).
 pub fn read_projected(lake: &dyn Lake, key: &str, from: NaiveDate, to: NaiveDate) -> Result<LakeCols, String> {
-    let (tail, len) = lake.get_tail(key, TAIL_BYTES)?;
-    if tail.len() as u64 >= len {
-        return read_lake_parquet(tail);
+    read_parts(lake, key, from, to, false, None, None, None).map(|p| p.cols)
+}
+
+/// `compact` — склеенный файл: ещё колонка `observed_at` и метаданные `flights.compact`
+/// (без запасного чтения целиком: оно их не даёт). `city` — только row group'ы этого города
+/// вылета (общий файл мелких городов отсортирован по городу). `select` — нужен ли файл по его
+/// метаданным (нет снимков под запрос — строки не читаются). `dest` — только строки с этим
+/// городом или аэропортом прилёта: сначала читаются две колонки прилёта, остальные (с JSON
+/// плеч и цепочки) разбираются только у подходящих строк — у Москвы это ~2% прочитанного.
+#[allow(clippy::too_many_arguments)]
+fn read_parts(lake: &dyn Lake, key: &str, from: NaiveDate, to: NaiveDate, compact: bool, city: Option<&str>, select: Option<&dyn Fn(&str) -> bool>, dest: Option<&str>) -> Result<Projected, String> {
+    let (mut tail, len) = lake.get_tail(key, TAIL_BYTES)?;
+    if !compact && tail.len() as u64 >= len {
+        return read_lake_parquet(tail).map(Projected::plain);
+    }
+    // футер длиннее хвоста (у склеенного файла row group'ов и снимков много) — дочитываем
+    if tail.len() >= 8 && (tail.len() as u64) < len {
+        let footer = u32::from_le_bytes(tail[tail.len() - 8..tail.len() - 4].try_into().unwrap()) as u64 + 8;
+        if footer > tail.len() as u64 && footer <= len {
+            tail = lake.get_tail(key, footer)?.0;
+        }
     }
     let mut sp = Sparse { len, parts: vec![(len - tail.len() as u64, tail)] };
     let meta = match ParquetMetaDataReader::new().parse_and_finish(&sp) {
         Ok(m) => m,
-        Err(_) => return lake.get(key).and_then(read_lake_parquet),
+        Err(e) if compact => return Err(format!("parquet: {e}")),
+        Err(_) => return lake.get(key).and_then(read_lake_parquet).map(Projected::plain),
     };
+    let compact_meta = meta.file_metadata().key_value_metadata().and_then(|kv| kv.iter().find(|k| k.key == COMPACT_META)).and_then(|k| k.value.clone());
+    if let (Some(select), Some(m)) = (select, compact_meta.as_deref()) {
+        if !select(m) {
+            return Ok(Projected { cols: LakeCols::empty(), observed: Vec::new(), compact_meta });
+        }
+    }
     let schema = meta.file_metadata().schema_descr();
-    let leaves: Vec<usize> = (0..schema.num_columns()).filter(|&i| COLUMNS.contains(&schema.column(i).name())).collect();
+    let schema_cols = schema.num_columns();
+    let leaf_names: Vec<String> = (0..schema_cols).map(|i| schema.column(i).name().to_string()).collect();
+    let wanted = |name: &str| COLUMNS.contains(&name) || (compact && name == "observed_at");
+    let leaves: Vec<usize> = (0..schema.num_columns()).filter(|&i| wanted(schema.column(i).name())).collect();
     let day_col = (0..schema.num_columns()).find(|&i| schema.column(i).name() == "search_date");
-    let groups: Vec<usize> = (0..meta.num_row_groups()).filter(|&rg| !row_group_outside(&meta, rg, day_col, from, to)).collect();
+    let origin_col = city.and_then(|_| (0..schema.num_columns()).find(|&i| schema.column(i).name() == "origin"));
+    let groups: Vec<usize> = (0..meta.num_row_groups())
+        .filter(|&rg| !row_group_outside(&meta, rg, day_col, from, to) && !city.is_some_and(|c| row_group_other_city(&meta, rg, origin_col, c)))
+        .collect();
     if groups.is_empty() {
-        return Ok(LakeCols::empty());
+        return Ok(Projected { cols: LakeCols::empty(), observed: Vec::new(), compact_meta });
     }
     let mut ranges: Vec<(u64, u64)> = groups.iter().flat_map(|&rg| leaves.iter().map(move |&c| (rg, c))).map(|(rg, c)| meta.row_group(rg).column(c).byte_range()).collect();
     ranges.sort();
@@ -281,23 +434,64 @@ pub fn read_projected(lake: &dyn Lake, key: &str, from: NaiveDate, to: NaiveDate
     }
     let arrow_meta = ArrowReaderMetadata::try_new(Arc::new(meta), ArrowReaderOptions::default()).map_err(|e| format!("parquet: {e}"))?;
     let mask = ProjectionMask::leaves(arrow_meta.metadata().file_metadata().schema_descr(), leaves);
-    let reader = ParquetRecordBatchReaderBuilder::new_with_metadata(sp, arrow_meta).with_projection(mask).with_row_groups(groups).with_batch_size(8192).build().map_err(|e| format!("parquet: {e}"))?;
-    let mut out: Option<LakeCols> = None;
-    for batch in reader {
-        let cols = LakeCols::from_batch(&batch.map_err(|e| format!("parquet: {e}"))?)?;
-        match &mut out {
-            Some(o) => o.append(cols),
-            None => out = Some(cols),
+    let dest_leaves: Vec<usize> = (0..schema_cols).filter(|&i| matches!(leaf_names[i].as_str(), "destination" | "destination_airport")).collect();
+    // склеенный файл — row group'ы разбираются в несколько потоков
+    let n_parts = if compact { PAR_PARTS.min(groups.len()) } else { 1 };
+    let per = groups.len().div_ceil(n_parts);
+    let decode = |rgs: Vec<usize>| -> Result<(LakeCols, Vec<Option<String>>), String> {
+        let mut builder = ParquetRecordBatchReaderBuilder::new_with_metadata(sp.clone(), arrow_meta.clone()).with_projection(mask.clone()).with_row_groups(rgs).with_batch_size(8192);
+        if let (Some(dest), false) = (dest, dest_leaves.is_empty()) {
+            let dest = dest.to_string();
+            let pred = ArrowPredicateFn::new(ProjectionMask::leaves(arrow_meta.metadata().file_metadata().schema_descr(), dest_leaves.clone()), move |b: RecordBatch| {
+                let hit = |name: &str| -> Vec<bool> {
+                    match str_col(&b, name) {
+                        Ok(v) => v.iter().map(|s| s.as_deref().is_some_and(|s| s.eq_ignore_ascii_case(&dest))).collect(),
+                        Err(_) => vec![true; b.num_rows()],
+                    }
+                };
+                let (a, c) = (hit("destination"), hit("destination_airport"));
+                Ok(BooleanArray::from(a.iter().zip(&c).map(|(x, y)| *x || *y).collect::<Vec<bool>>()))
+            });
+            builder = builder.with_row_filter(RowFilter::new(vec![Box::new(pred)]));
         }
+        let reader = builder.build().map_err(|e| format!("parquet: {e}"))?;
+        let mut out = LakeCols::empty();
+        let mut observed = Vec::new();
+        for batch in reader {
+            let batch = batch.map_err(|e| format!("parquet: {e}"))?;
+            if compact {
+                observed.extend(str_col(&batch, "observed_at")?);
+            }
+            out.append(LakeCols::from_batch(&batch)?);
+        }
+        Ok((out, observed))
+    };
+    let chunks: Vec<Vec<usize>> = groups.chunks(per).map(|c| c.to_vec()).collect();
+    let results: Vec<Result<(LakeCols, Vec<Option<String>>), String>> = if chunks.len() == 1 {
+        chunks.into_iter().map(decode).collect()
+    } else {
+        std::thread::scope(|s| {
+            let decode = &decode;
+            let handles: Vec<_> = chunks.into_iter().map(|c| s.spawn(move || decode(c))).collect();
+            handles.into_iter().map(|h| h.join().unwrap()).collect()
+        })
+    };
+    let mut out = LakeCols::empty();
+    let mut observed = Vec::new();
+    for r in results {
+        let (cols, obs) = r?;
+        out.append(cols);
+        observed.extend(obs);
     }
-    Ok(out.unwrap_or_else(LakeCols::empty))
+    Ok(Projected { cols: out, observed, compact_meta })
 }
 
 // ---------------------------------------------------------------- кэш выжимок файлов
 
 #[derive(Default)]
 struct FileCache {
-    map: HashMap<String, Arc<FileRows>>,
+    /// Обычный файл — одна выжимка, склеенный — по выжимке на снимок под запрос.
+    map: HashMap<String, Arc<Vec<Arc<FileRows>>>>,
     order: VecDeque<String>,
     rows: usize,
 }
@@ -311,22 +505,26 @@ fn file_cache_key(q: &DynamicsQuery, key: &str) -> String {
     format!("{}|{}|{}|{}|{}", q.origin, q.destination, q.from, q.to, key)
 }
 
-fn cache_get(k: &str) -> Option<Arc<FileRows>> {
+fn cache_get(k: &str) -> Option<Arc<Vec<Arc<FileRows>>>> {
     file_cache().lock().unwrap().map.get(k).cloned()
 }
 
-fn cache_put(k: String, v: Arc<FileRows>) {
+fn cache_rows(v: &[Arc<FileRows>]) -> usize {
+    v.iter().map(|f| f.rows.len() + 1).sum::<usize>().max(1)
+}
+
+fn cache_put(k: String, v: Arc<Vec<Arc<FileRows>>>) {
     let mut c = file_cache().lock().unwrap();
     if c.map.contains_key(&k) {
         return;
     }
-    c.rows += v.rows.len() + 1;
+    c.rows += cache_rows(&v);
     c.map.insert(k.clone(), v);
     c.order.push_back(k);
     while c.rows > FILE_CACHE_ROWS {
         let Some(old) = c.order.pop_front() else { break };
         if let Some(v) = c.map.remove(&old) {
-            c.rows -= v.rows.len() + 1;
+            c.rows -= cache_rows(&v);
         }
     }
 }
@@ -350,6 +548,28 @@ pub fn pick_files(q: &DynamicsQuery, keys: &[String]) -> Vec<(String, FileMeta)>
     out
 }
 
+/// Склеенные файлы города вылета запроса и общие файлы мелких городов (снимки внутри
+/// отбирает `compact_rows`).
+pub fn pick_compact(q: &DynamicsQuery, keys: &[String]) -> Vec<String> {
+    let mut out: Vec<String> = keys.iter().filter(|k| matches!(compact_origin(k), Some(o) if o == q.origin_city || o == COMPACT_SMALL)).cloned().collect();
+    out.sort();
+    out
+}
+
+/// Выжимки одного файла под запрос: обычный — одна, склеенный — по снимку.
+fn read_file(lake: &dyn Lake, q: &DynamicsQuery, key: &str, meta: Option<&FileMeta>) -> Result<Vec<Arc<FileRows>>, String> {
+    match meta {
+        Some(m) => read_parts(lake, key, q.from, q.to, false, None, None, Some(&q.destination)).map(|p| vec![Arc::new(rows_of(&q.origin, &q.origin_city, &q.destination, m, &p.cols))]),
+        None => {
+            let shared = compact_origin(key) == Some(COMPACT_SMALL);
+            let select = |meta: &str| compact_select(q, meta).map(|s| !s.is_empty()).unwrap_or(true);
+            let p = read_parts(lake, key, q.from, q.to, true, shared.then_some(q.origin_city.as_str()), Some(&select), Some(&q.destination))?;
+            let meta = p.compact_meta.ok_or("нет метаданных склейки")?;
+            compact_rows(q, &p.cols, &p.observed, &meta)
+        }
+    }
+}
+
 /// Ключи файлов города вылета за последние `history_days` дней загрузки.
 fn list_keys(lake: &dyn Lake, q: &DynamicsQuery) -> Result<Vec<String>, String> {
     let today = Utc::now().date_naive();
@@ -364,11 +584,14 @@ fn list_keys(lake: &dyn Lake, q: &DynamicsQuery) -> Result<Vec<String>, String> 
             s.spawn(|| loop {
                 let i = next.fetch_add(1, Ordering::Relaxed);
                 let Some(d) = days.get(i) else { break };
-                let res = lake.list(&format!("tickets/fetched={d}/origin={}/", q.origin_city));
-                let mut o = out.lock().unwrap();
-                match res {
-                    Ok(keys) => o.0.extend(keys),
-                    Err(e) => o.1 = Some(e),
+                // папка города и общий склеенный файл мелких городов дня
+                for dir in [q.origin_city.as_str(), COMPACT_SMALL] {
+                    let res = lake.list(&format!("tickets/fetched={d}/origin={dir}/"));
+                    let mut o = out.lock().unwrap();
+                    match res {
+                        Ok(keys) => o.0.extend(keys),
+                        Err(e) => o.1 = Some(e),
+                    }
                 }
             });
         }
@@ -411,8 +634,10 @@ fn assemble(q: &DynamicsQuery, files: &[Arc<FileRows>], failed: usize) -> Value 
             }
             let p = prices.entry((key.as_str(), si, *bag)).or_insert(f64::INFINITY);
             *p = p.min(*price);
+            // в одном снимке рейс бывает у нескольких агентов с разной «основной» авиакомпанией:
+            // выбор не должен зависеть от порядка строк (в склеенном файле он другой)
             let e = flights.entry(key.as_str()).or_insert((f.observed, flight));
-            if e.0 <= f.observed {
+            if e.0 < f.observed || (e.0 == f.observed && flight.airline < e.1.airline) {
                 *e = (f.observed, flight);
             }
         }
@@ -452,7 +677,7 @@ pub struct Progress {
 /// История цен направления из озера.
 pub fn run(lake: &dyn Lake, q: &DynamicsQuery, progress: &Progress) -> Result<Value, String> {
     let keys = list_keys(lake, q)?;
-    let files = pick_files(q, &keys);
+    let files: Vec<(String, Option<FileMeta>)> = pick_files(q, &keys).into_iter().map(|(k, m)| (k, Some(m))).chain(pick_compact(q, &keys).into_iter().map(|k| (k, None))).collect();
     if files.len() > MAX_FILES {
         return Err(format!("Слишком много снимков ({}): сузьте дни вылета или глубину истории.", files.len()));
     }
@@ -470,8 +695,8 @@ pub fn run(lake: &dyn Lake, q: &DynamicsQuery, progress: &Progress) -> Result<Va
                         progress.cached.fetch_add(1, Ordering::Relaxed);
                         Ok(v)
                     }
-                    None => read_projected(lake, key, q.from, q.to).map(|cols| {
-                        let v = Arc::new(rows_of(&q.origin, &q.origin_city, &q.destination, meta, &cols));
+                    None => read_file(lake, q, key, meta.as_ref()).map(|v| {
+                        let v = Arc::new(v);
                         cache_put(ck, v.clone());
                         v
                     }),
@@ -479,7 +704,7 @@ pub fn run(lake: &dyn Lake, q: &DynamicsQuery, progress: &Progress) -> Result<Va
                 progress.done.fetch_add(1, Ordering::Relaxed);
                 let mut r = results.lock().unwrap();
                 match res {
-                    Ok(rows) => r.0.push(rows),
+                    Ok(rows) => r.0.extend(rows.iter().cloned()),
                     Err(e) => {
                         eprintln!("[dynamics] {key}: {e}");
                         r.1 += 1;
@@ -644,6 +869,94 @@ mod tests {
         assert_eq!(v["flights"].as_array().unwrap().len(), 0);
         assert_eq!(v["files"], 2);
         std::fs::remove_dir_all(root).unwrap();
+    }
+
+    /// Склеенный файл как у collector/compact.py: строки снимков с `observed_at` и список
+    /// снимков (момент, направление, окно дней) в метаданных `flights.compact`.
+    /// Снимок склеенного файла: (момент, город, направление, день, последний день, билеты).
+    type Snap<'a> = (&'a str, &'a str, Option<&'a str>, String, String, Vec<crate::ticket::Ticket>);
+
+    fn write_compact(root: &std::path::Path, fetched: NaiveDate, dir: &str, snaps: &[Snap]) {
+        use arrow::array::{ArrayRef, RecordBatch, StringArray};
+        use arrow::datatypes::{DataType, Field, Schema};
+        let mut batches = Vec::new();
+        for (at, _, _, _, _, tickets) in snaps {
+            let ipc = crate::collector::testing::lake_ipc(tickets);
+            for b in arrow::ipc::reader::StreamReader::try_new(std::io::Cursor::new(ipc), None).unwrap() {
+                let b = b.unwrap();
+                let mut fields: Vec<Field> = b.schema().fields().iter().map(|f| f.as_ref().clone()).collect();
+                fields.push(Field::new("observed_at", DataType::Utf8, true));
+                let mut cols: Vec<ArrayRef> = b.columns().to_vec();
+                cols.push(Arc::new(StringArray::from(vec![Some(*at); b.num_rows()])));
+                batches.push(RecordBatch::try_new(Arc::new(Schema::new(fields)), cols).unwrap());
+            }
+        }
+        let meta = json!({"v": 1, "snapshots": snaps.iter().map(|(at, origin, dest, day, day_to, _)| json!({"at": at, "origin": origin, "destination": dest, "day": day, "day_to": day_to})).collect::<Vec<_>>()});
+        let props = parquet::file::properties::WriterProperties::builder()
+            .set_key_value_metadata(Some(vec![parquet::file::metadata::KeyValue::new(COMPACT_META.to_string(), meta.to_string())]))
+            .build();
+        let path = root.join(format!("tickets/fetched={fetched}/origin={dir}/{dir}{COMPACT_SUFFIX}"));
+        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+        let mut w = ArrowWriter::try_new(std::fs::File::create(path).unwrap(), batches[0].schema(), Some(props)).unwrap();
+        for b in &batches {
+            w.write(b).unwrap();
+        }
+        w.close().unwrap();
+    }
+
+    #[test]
+    fn compact_file_gives_same_history() {
+        let today = Utc::now().date_naive();
+        let day = today + chrono::Duration::days(20);
+        let (ds, ds2) = (day.to_string(), (day + chrono::Duration::days(1)).to_string());
+        let other = (day + chrono::Duration::days(3)).to_string();
+        let f1 = today - chrono::Duration::days(5);
+        let f2 = today - chrono::Duration::days(2);
+        let at = |f: NaiveDate, t: &str| format!("{f}T{t}+00:00");
+        let (a1, a2, a3, a4, a5) = (at(f1, "08:00:00"), at(f1, "09:00:00"), at(f2, "09:30:00"), at(f2, "10:00:00"), at(f2, "11:00:00"));
+        let mut cheap_ist = ticket("MOW", "IST", &ds, 5000.0);
+        cheap_ist.price = Some(4000.0);
+        let plain = std::env::temp_dir().join(format!("dyn-plain-{}", uuid::Uuid::new_v4()));
+        let packed = std::env::temp_dir().join(format!("dyn-packed-{}", uuid::Uuid::new_v4()));
+        let t = |p: f64| ticket("MOW", "EVN", &ds, p);
+        // день f1: окно на два дня и направленный MOW-EVN
+        write_file(&plain, &format!("tickets/fetched={f1}/origin=MOW/MOW-ANY__{ds}..{ds2}__08-00-00Z.parquet"), &[t(10000.0), t(11000.0), cheap_ist.clone()]);
+        write_file(&plain, &format!("tickets/fetched={f1}/origin=MOW/MOW-EVN__{ds}__09-00-00Z.parquet"), &[t(9000.0)]);
+        // день f2: подорожал; MOW-IST (не наше направление); другой день вылета
+        write_file(&plain, &format!("tickets/fetched={f2}/origin=MOW/MOW-ANY__{ds}__09-30-00Z.parquet"), &[t(12000.0)]);
+        write_file(&plain, &format!("tickets/fetched={f2}/origin=MOW/MOW-IST__{ds}__10-00-00Z.parquet"), &[cheap_ist.clone()]);
+        write_file(&plain, &format!("tickets/fetched={f2}/origin=MOW/MOW-ANY__{other}__11-00-00Z.parquet"), &[ticket("MOW", "EVN", &other, 1.0)]);
+        // день f1 — в общем файле мелких городов, вместе с LED той же секунды
+        write_file(&plain, &format!("tickets/fetched={f1}/origin=LED/LED-ANY__{ds}__08-00-00Z.parquet"), &[ticket("LED", "EVN", &ds, 1.0)]);
+        write_compact(&packed, f1, COMPACT_SMALL, &[
+            (a1.as_str(), "LED", None, ds.clone(), ds.clone(), vec![ticket("LED", "EVN", &ds, 1.0)]),
+            (a1.as_str(), "MOW", None, ds.clone(), ds2.clone(), vec![t(10000.0), t(11000.0), cheap_ist.clone()]),
+            (a2.as_str(), "MOW", Some("EVN"), ds.clone(), ds.clone(), vec![t(9000.0)]),
+        ]);
+        // пустой снимок: билетов нет, но день смотрели (в склеенном — только в метаданных)
+        write_file(&plain, &format!("tickets/fetched={f2}/origin=MOW/MOW-ANY__{ds}__12-00-00Z.parquet"), &[]);
+        let a6 = at(f2, "12:00:00");
+        write_compact(&packed, f2, "MOW", &[
+            (a3.as_str(), "MOW", None, ds.clone(), ds.clone(), vec![t(12000.0)]),
+            (a4.as_str(), "MOW", Some("IST"), ds.clone(), ds.clone(), vec![cheap_ist]),
+            (a5.as_str(), "MOW", None, other.clone(), other.clone(), vec![ticket("MOW", "EVN", &other, 1.0)]),
+            (a6.as_str(), "MOW", None, ds.clone(), ds.clone(), vec![]),
+        ]);
+        assert_eq!(compact_origin(&format!("tickets/fetched={f2}/origin=MOW/MOW{COMPACT_SUFFIX}")), Some("MOW"));
+        assert_eq!(compact_origin(&format!("tickets/fetched={f2}/origin=MOW/LED{COMPACT_SUFFIX}")), None);
+        for (origin, city, dest) in [("MOW", "MOW", "EVN"), ("MOW", "MOW", "IST"), ("MOWA", "MOW", "EVN"), ("LED", "LED", "EVN")] {
+            let qq = DynamicsQuery { to: day + chrono::Duration::days(1), ..q(origin, city, dest, day) };
+            let a = run(&LocalLake::new(&plain.to_string_lossy()), &qq, &Progress::default()).unwrap();
+            let b = run(&LocalLake::new(&packed.to_string_lossy()), &qq, &Progress::default()).unwrap();
+            assert_eq!(a["snapshots"], b["snapshots"], "{origin}-{dest}");
+            assert_eq!(a["flights"], b["flights"], "{origin}-{dest}");
+            assert_eq!(a["obs"], b["obs"], "{origin}-{dest}");
+            assert_eq!(b["files_failed"], 0);
+        }
+        let a = run(&LocalLake::new(&plain.to_string_lossy()), &q("MOW", "MOW", "EVN", day), &Progress::default()).unwrap();
+        assert_eq!(a["files"], 4, "{a}");   // 08:00, 09:00, 09:30, 12:00 (пустой)
+        std::fs::remove_dir_all(plain).unwrap();
+        std::fs::remove_dir_all(packed).unwrap();
     }
 
     /// Озеро, считающее скачанные байты.

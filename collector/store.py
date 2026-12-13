@@ -62,11 +62,21 @@ class LocalStore:
         path.write_bytes((self.root / src).read_bytes())
 
     def delete(self, keys: Iterable[str]) -> None:
+        """Удаляет файлы; опустевшие папки (город после склейки или ретеншна, день) — тоже."""
+        dirs = set()
         for k in keys:
             try:
                 (self.root / k).unlink()
             except FileNotFoundError:
                 pass
+            dirs.add((self.root / k).parent)
+        for d in sorted(dirs, key=lambda p: len(p.parts), reverse=True):
+            while d != self.root and self.root in d.parents:
+                try:
+                    d.rmdir()          # только пустую
+                except OSError:
+                    break
+                d = d.parent
 
 
 class S3Store:
