@@ -667,8 +667,6 @@ select:disabled{opacity:.4}
 .dyn-spark-empty{width:100%}
 @media(max-width:620px){
   .dyn-cal-cell{min-height:70px;padding:4px}
-  .dyn-cal-cell b{font-size:10.5px}
-  .dyn-cal-cell .dyn-delta{display:none}
 }
 .dyn-heat-wrap{overflow:auto;border:1px solid var(--line);border-radius:12px;max-height:620px;background:var(--panel)}
 .dyn-heat-table{border-collapse:separate;border-spacing:2px;font-size:11px}
@@ -691,8 +689,36 @@ select:disabled{opacity:.4}
 .dyn-heat-mode{display:inline-flex;margin-left:auto}
 .dyn-heat-mode button{flex:0 1 auto;padding:4px 10px;font-size:12px}
 .dyn-cal-cell .dn,.dyn-cal-cell .dyn-delta{color:inherit;opacity:.75}
-.dyn-cal-cell b.short{display:none}
-@media(max-width:620px){.dyn-cal-cell b.full{display:none}.dyn-cal-cell b.short{display:block}}
+/* Раскладка ячейки зависит от её ширины, а не от экрана: все клетки одинаковые, ничего не скачет. */
+.dyn-cal-cell{container-type:inline-size}
+.dyn-cal-cell .short{display:none}
+.dyn-cal-cell .pr{display:flex;align-items:baseline;gap:5px;min-width:0;white-space:nowrap}
+.dyn-cal-cell .pr .dyn-delta{font-size:11px}
+.dyn-cal-cell .mm{display:flex;flex-wrap:wrap-reverse;justify-content:space-between;gap:3px 4px;margin-top:auto;padding-top:2px}
+.dyn-cal-cell .mx,.dyn-cal-cell .mn{max-width:100%;padding:1px 5px;border-radius:6px;background:rgba(10,14,20,.55);
+  font-size:10.5px;line-height:1.35;font-weight:600;font-variant-numeric:tabular-nums;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
+.dyn-cal-cell .mx{color:#ff8a80}
+.dyn-cal-cell .mn{color:#7ee2a8}
+/* поуже: в плашках сокращённая цена, потом процент своей строкой, потом и цена сокращённая */
+@container (max-width:129px){
+  .dyn-cal-cell .mm .full{display:none}
+  .dyn-cal-cell .mm .short{display:inline}
+}
+@container (max-width:114px){
+  .dyn-cal-cell .pr{flex-direction:column;align-items:flex-start;gap:0}
+}
+@container (max-width:84px){
+  .dyn-cal-cell .mx,.dyn-cal-cell .mn{font-size:9.5px;padding:1px 3px;border-radius:5px}
+  .dyn-cal-cell .mm{gap:2px}
+}
+@container (max-width:62px){
+  .dyn-cal-cell b.full{display:none}
+  .dyn-cal-cell b.short{display:inline}
+  .dyn-cal-cell b{font-size:10.5px}
+  .dyn-cal-cell .pr .dyn-delta{font-size:8px}
+  .dyn-cal-cell .mx,.dyn-cal-cell .mn{font-size:9px;padding:0 3px;border-radius:4px}
+  .dyn-cal-cell .mm{gap:2px}
+}
 .dyn-ptable{border-collapse:separate;border-spacing:0;font-size:12.5px;font-variant-numeric:tabular-nums}
 .dyn-ptable th,.dyn-ptable td{padding:6px 10px;border-bottom:1px solid var(--line);white-space:nowrap;text-align:right}
 .dyn-ptable thead th{position:sticky;top:0;background:var(--panel2);color:var(--muted);font-weight:600;font-size:11.5px;z-index:1}

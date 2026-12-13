@@ -41,12 +41,19 @@ const WD = ['Пн', 'Вт', 'Ср', 'Чт', 'Пт', 'Сб', 'Вс']
 const scaled = (series: Series[], unit: ChartUnit) => (unit === 'pct' ? toPct(series) : series)
 
 // Последняя цена серии, первая и изменение.
-export function summary(s: Series): { last: number | null; first: number | null; diff: number | null } {
+export function summary(s: Series): { last: number | null; first: number | null; diff: number | null; min: number | null; max: number | null } {
   const vals = s.points.filter((p) => p.v !== null)
   const lastP = s.points[s.points.length - 1]
   const last = lastP && lastP.v !== null ? lastP.v : null
   const first = vals.length ? vals[0].v : null
-  return { last, first, diff: last !== null && first !== null ? last - first : null }
+  const vs = vals.map((p) => p.v as number)
+  return {
+    last,
+    first,
+    diff: last !== null && first !== null ? last - first : null,
+    min: vs.length ? Math.min(...vs) : null,
+    max: vs.length ? Math.max(...vs) : null,
+  }
 }
 
 function Delta({ diff, first }: { diff: number | null; first: number | null }) {
@@ -64,6 +71,8 @@ function Delta({ diff, first }: { diff: number | null; first: number | null }) {
 export function GridView({ series, format, unit, onPick }: ViewProps & { onPick?: (id: string) => void }) {
   // в «рядом» каждая карточка подписана — цвет один на всех
   const sc = useMemo(() => scaled(series, unit).map((s) => (series.length > PALETTE.length ? { ...s, color: PALETTE[0] } : s)), [series, unit])
+  // время — общее (моменты снимков совпадают по горизонтали), шкала цен — своя у каждого дня:
+  // с общей один дорогой день сплющивает линии остальных
   const dom = useMemo(() => domains(sc, format), [sc, format])
   return (
     <div className="dyn-grid-view">
@@ -77,7 +86,7 @@ export function GridView({ series, format, unit, onPick }: ViewProps & { onPick?
               <b>{sm.last !== null ? money(sm.last) : '—'}</b>
               <Delta diff={sm.diff} first={sm.first} />
             </div>
-            <PriceChart series={[s]} format={format} unit={unit} mini height={130} xDomain={dom?.x} yDomain={dom?.y} emptyText="нет билетов" />
+            <PriceChart series={[s]} format={format} unit={unit} mini height={130} xDomain={dom?.x} emptyText="нет билетов" />
           </div>
         )
       })}
@@ -158,7 +167,7 @@ export function CalendarView({ series, onPick, picked }: { series: Series[]; onP
       <div className="dyn-cal-legend">
         Цвет — цена в последнем снимке: <span className="sw" style={{ background: heatColor(hi, lo, hi) }} /> дороже
         <span className="sw" style={{ background: heatColor((lo + hi) / 2, lo, hi) }} />
-        <span className="sw" style={{ background: heatColor(lo, lo, hi) }} /> дешевле · линия — как менялась цена дня
+        <span className="sw" style={{ background: heatColor(lo, lo, hi) }} /> дешевле · под линией — минимум и максимум за историю
       </div>
       {months.map((ym) => {
         const [y, m] = ym.split('-').map(Number)
@@ -178,15 +187,34 @@ export function CalendarView({ series, onPick, picked }: { series: Series[]; onP
                 const s = byDay.get(d)
                 if (!s) return <div key={i} className="dyn-cal-cell out"><span className="dn">{+d.slice(8)}</span></div>
                 const sm = summary(s)
-                const bg = sm.last !== null ? heatColor(sm.last, lo, hi) : undefined
+                const ink = sm.last !== null ? heatInk(sm.last, lo, hi) : undefined
+                const val = (v: number) => (
+                  <>
+                    <span className="full">{money(v)}</span>
+                    <span className="short">{short(v)}</span>
+                  </>
+                )
                 return (
-                  <button key={i} className={`dyn-cal-cell ${picked === d ? 'picked' : ''} ${sm.last === lo ? 'best' : ''}`} style={{ background: bg, color: sm.last !== null ? heatInk(sm.last, lo, hi) : undefined }} onClick={() => onPick?.(d)}>
+                  <button
+                    key={i}
+                    className={`dyn-cal-cell ${picked === d ? 'picked' : ''} ${sm.last === lo ? 'best' : ''}`}
+                    style={sm.last !== null ? { background: heatColor(sm.last, lo, hi), color: ink } : undefined}
+                    onClick={() => onPick?.(d)}
+                  >
                     <span className="dn">{+d.slice(8)}</span>
                     {sm.last === lo && <span className="star" title="Дешевле всего">★</span>}
-                    <b className="full">{sm.last !== null ? money(sm.last) : '—'}</b>
-                    <b className="short">{sm.last !== null ? short(sm.last) : '—'}</b>
-                    <Sparkline series={{ ...s, color: sm.last !== null ? heatInk(sm.last, lo, hi) : '#e8ecf3' }} />
-                    <Delta diff={sm.diff} first={sm.first} />
+                    <span className="pr">
+                      <b className="full">{sm.last !== null ? money(sm.last) : '—'}</b>
+                      <b className="short">{sm.last !== null ? short(sm.last) : '—'}</b>
+                      <Delta diff={sm.diff} first={sm.first} />
+                    </span>
+                    <Sparkline series={{ ...s, color: ink ?? '#e8ecf3' }} />
+                    {sm.min !== null && sm.max !== null && sm.max > sm.min && (
+                      <span className="mm">
+                        <span className="mn" title="Самая низкая цена дня за историю">{val(sm.min)}</span>
+                        <span className="mx" title="Самая высокая цена дня за историю">{val(sm.max)}</span>
+                      </span>
+                    )}
                   </button>
                 )
               })}

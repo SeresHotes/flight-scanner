@@ -191,7 +191,10 @@ export function PriceChart({
 
   const hoverT = hover !== null ? ts[hover] : null
   const fmtV = (v: number) => (unit === 'pct' ? pct(v) : money(v))
-  const fmtTick = (v: number) => (unit === 'pct' ? `${Math.round(v)}%` : mini && v >= 10000 ? `${Math.round(v / 1000)}к` : Math.round(v).toLocaleString('ru-RU'))
+  // в мини-графике — тысячами; шаг меньше тысячи (узкая шкала) — с десятыми, иначе подписи сливаются
+  const tickStep = yTicks.length > 1 ? yTicks[1] - yTicks[0] : 1000
+  const fmtTick = (v: number) =>
+    unit === 'pct' ? `${Math.round(v)}%` : mini && v >= 10000 ? `${(v / 1000).toFixed(tickStep < 1000 ? 1 : 0)}к` : Math.round(v).toLocaleString('ru-RU')
 
   function onMove(e: React.MouseEvent<SVGRectElement>) {
     const rect = (e.currentTarget.ownerSVGElement as SVGSVGElement).getBoundingClientRect()
