@@ -10,6 +10,7 @@ interface LakeDay {
   day: string
   files: number
   bytes: number
+  repacked?: number // сколько файлов дня уже уплотнено (без ссылок на покупку)
 }
 
 interface LakeUsage {
@@ -28,12 +29,15 @@ const num = (n: number) => n.toLocaleString('ru-RU')
 
 // Средний прирост в день: по полным дням — без сегодняшнего (ещё идёт) и без первого
 // (озеро могло начаться с середины дня или ретеншн уже срезал его часть); последние 7.
-export function dailyAvg(days: LakeDay[], today: string): { avg: number; n: number } | null {
+// Файлы через двое суток уплотняются — если есть уплотнённые дни, считаем по ним: так
+// озеро растёт в итоге (свежие дни пока весят больше).
+export function dailyAvg(days: LakeDay[], today: string): { avg: number; n: number; packed: boolean } | null {
   let full = days.filter((d) => d.day < today)
   if (full.length > 1) full = full.slice(1)
-  full = full.slice(-7)
-  if (!full.length) return null
-  return { avg: full.reduce((s, d) => s + d.bytes, 0) / full.length, n: full.length }
+  const packed = full.filter((d) => d.repacked !== undefined && d.repacked >= d.files)
+  const use = (packed.length ? packed : full).slice(-7)
+  if (!use.length) return null
+  return { avg: use.reduce((s, d) => s + d.bytes, 0) / use.length, n: use.length, packed: packed.length > 0 }
 }
 
 export function LakePage() {
@@ -72,7 +76,9 @@ export function LakePage() {
             </div>
             <div className="stat">
               <div className="n">{avg ? size(avg.avg) : '—'}</div>
-              <div className="l">в день{avg && <>, в среднем за {avg.n} {plural(avg.n, 'полный день', 'полных дня', 'полных дней')}</>}</div>
+              <div className="l">
+                в день{avg && <>, в среднем за {avg.n} {plural(avg.n, 'полный день', 'полных дня', 'полных дней')}{avg.packed && ' после уплотнения'}</>}
+              </div>
             </div>
             <div className="stat">
               <div className="n">{avg ? size(avg.avg * 7) : '—'}</div>
@@ -94,7 +100,9 @@ export function LakePage() {
           <div className="lake-days">
             {[...data.days].reverse().map((d) => (
               <div key={d.day} className="lake-day">
-                <span className="lake-d">{dayShort(d.day)}{d.day === today ? ' (идёт)' : ''}</span>
+                <span className="lake-d" title={d.repacked !== undefined && d.repacked >= d.files ? 'уплотнён' : undefined}>
+                  {dayShort(d.day)}{d.day === today ? ' (идёт)' : ''}
+                </span>
                 <span className="lake-bar">
                   <i style={{ width: `${(d.bytes / maxDay) * 100}%` }} />
                 </span>

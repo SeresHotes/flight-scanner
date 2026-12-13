@@ -95,6 +95,10 @@ class Index:
         if "error_msg" not in cols:  # индекс до 02.10.2026: текст ошибки источника не хранился
             self._conn.execute("ALTER TABLE series ADD COLUMN error_msg TEXT")
             self._conn.commit()
+        fcols = {r["name"] for r in self._conn.execute("PRAGMA table_info(files)")}
+        if "repacked" not in fcols:  # до 13.12.2026 файлы не уплотнялись (collector/repack.py)
+            self._conn.execute("ALTER TABLE files ADD COLUMN repacked INTEGER NOT NULL DEFAULT 0")
+            self._conn.commit()
         self._lock = threading.RLock()
 
     def close(self) -> None:
@@ -253,12 +257,32 @@ class Index:
         return [{"key": r["key"], "created_at": r["created_at"], "bytes": int(r["bytes"])} for r in rows]
 
     def files_by_day(self) -> List[Dict[str, Any]]:
-        """Файлы озера по дням загрузки (UTC, по created_at): число и байты."""
+        """Файлы озера по дням загрузки (UTC, по created_at): число, байты, сколько уплотнено."""
         with self._lock:
             rows = self._conn.execute(
-                "SELECT substr(created_at, 1, 10) AS day, COUNT(*) AS n, COALESCE(SUM(bytes), 0) AS b "
-                "FROM files GROUP BY day ORDER BY day").fetchall()
-        return [{"day": r["day"], "files": int(r["n"]), "bytes": int(r["b"])} for r in rows]
+                "SELECT substr(created_at, 1, 10) AS day, COUNT(*) AS n, COALESCE(SUM(bytes), 0) AS b, "
+                "COALESCE(SUM(repacked = 1), 0) AS r FROM files GROUP BY day ORDER BY day").fetchall()
+        return [{"day": r["day"], "files": int(r["n"]), "bytes": int(r["b"]), "repacked": int(r["r"])}
+                for r in rows]
+
+    def files_to_repack(self, before: str, limit: int) -> List[str]:
+        """Ещё не уплотнённые файлы, загруженные раньше before (ISO), старейшие первыми."""
+        with self._lock:
+            rows = self._conn.execute(
+                "SELECT key FROM files WHERE repacked=0 AND created_at < ? ORDER BY created_at LIMIT ?",
+                (before, int(limit))).fetchall()
+        return [r["key"] for r in rows]
+
+    def mark_repacked(self, key: str, size: int) -> None:
+        with self._lock:
+            self._conn.execute("UPDATE files SET repacked=1, bytes=? WHERE key=?", (int(size), key))
+            self._conn.commit()
+
+    def mark_repack_failed(self, key: str) -> None:
+        """Файл не уплотнить (пропал, битый): repacked=2 — больше не пробуем, размер прежний."""
+        with self._lock:
+            self._conn.execute("UPDATE files SET repacked=2 WHERE key=?", (key,))
+            self._conn.commit()
 
     def files_bytes(self) -> int:
         with self._lock:

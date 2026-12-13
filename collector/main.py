@@ -206,7 +206,8 @@ def create_app(engine: Optional[Engine] = None, settings: Optional[Settings] = N
         e = eng()
         days = e.index.files_by_day()
         return {"bytes": sum(d["bytes"] for d in days), "files": sum(d["files"] for d in days),
-                "max_bytes": int(e.settings.lake_max_gb * GIB), "days": days}
+                "max_bytes": int(e.settings.lake_max_gb * GIB), "days": days,
+                "repack_after_hours": e.settings.repack_after_hours}
 
     @app.get("/v1/lake/files")
     def lake_files(since: Optional[str] = None) -> Dict[str, Any]:

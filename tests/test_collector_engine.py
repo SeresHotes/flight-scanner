@@ -278,3 +278,69 @@ def test_parse_legacy_date_layout_keys():
     moved = lake.series_file_key("АУР", None, cyr["day"], "", cyr["observed"])
     assert moved == "tickets/fetched=2026-09-28/origin=АУР/АУР-ANY__2026-09-28__18-33-46Z.parquet"
     assert lake.parse_file_key(moved)["origin"] == "АУР"
+
+
+def test_repack_drops_links_keeps_row_groups(env):
+    """Уплотнение: файл старше LAKE_REPACK_AFTER_HOURS переписан тем же ключом без ссылок,
+    row group'ы и серии из индекса читаются как раньше, размер в индексе обновлён."""
+    env.submit(SeriesRequest("MOW", None, "2026-10-15", day_to="2026-10-16"), client="crawl")
+    env.submit(SeriesRequest("MOW", "SEL", "2026-10-15"), client="crawl")
+    _run(env)
+    files = env.index.files_oldest_first()
+    before = {s: env.writer.read(*_placement(env, *s)) for s in [("MOW", None, "2026-10-15"), ("MOW", "SEL", "2026-10-15")]}
+    assert all(t["link"] for ts in before.values() for t in ts)
+    assert env.run_repack() == 0                      # ещё свежие
+    later = datetime.now(timezone.utc) + timedelta(hours=49)
+    env._now = lambda: later
+    assert env.run_repack() == len(files)
+    assert env.run_repack() == 0                      # повтор — ничего
+    root = Path(env.settings.lake_local_root)
+    for f in env.index.files_oldest_first():
+        assert f["bytes"] == (root / f["key"]).stat().st_size
+    for s, old in before.items():
+        new = env.writer.read(*_placement(env, *s))
+        assert [t["link"] for t in new] == [None] * len(old)
+        assert [{**t, "link": None} for t in old] == new
+    usage = env.index.files_by_day()
+    assert sum(d["repacked"] for d in usage) == len(files)
+
+
+def _placement(env, origin, dest, day):
+    row = env.index.get(origin, dest, day, "")
+    return row["file_key"], row["row_group"]
+
+
+def test_repack_bytes_same_layout(env):
+    import pyarrow as pa
+    import pyarrow.parquet as pq
+    from collector.repack import repack_bytes
+    env.submit(SeriesRequest("MOW", None, "2026-10-15", day_to="2026-10-17"), client="crawl")
+    _run(env)
+    key = env.index.files_oldest_first()[0]["key"]
+    data = (Path(env.settings.lake_local_root) / key).read_bytes()
+    new = repack_bytes(data)
+    a, b = pq.ParquetFile(pa.BufferReader(data)), pq.ParquetFile(pa.BufferReader(new))
+    assert a.schema_arrow == b.schema_arrow and a.num_row_groups == b.num_row_groups
+    for i in range(a.num_row_groups):
+        x, y = a.read_row_group(i), b.read_row_group(i)
+        assert x.num_rows == y.num_rows and y.column("link").null_count == y.num_rows
+        assert x.drop_columns(["link"]).equals(y.drop_columns(["link"]))
+
+
+def test_retention_keeps_disk_free(env):
+    """LAKE_MIN_FREE_GB: мало места на диске — удаляем старейшие, но не последние двое суток."""
+    env.settings.lake_max_gb = 0
+    env.settings.lake_min_free_gb = 10
+    t0 = datetime.now(timezone.utc) - timedelta(days=5)
+    for i, d in enumerate(["2026-10-15", "2026-10-16", "2026-10-17"]):
+        moment = t0 + timedelta(days=2 * i)           # 5, 3 и 1 день назад
+        env._now = lambda m=moment: m
+        env.submit(SeriesRequest("MOW", "SEL", d), client="crawl")
+        _run(env)
+    env._now = lambda: datetime.now(timezone.utc)
+    files = env.index.files_oldest_first()
+    env.store.free_bytes = lambda: 20 * 1024 ** 3
+    assert env.run_retention() == []
+    env.store.free_bytes = lambda: 9 * 1024 ** 3      # не хватает ~1 ГБ: удаляется всё, что старше 2 суток
+    assert env.run_retention() == [files[0]["key"], files[1]["key"]]
+    assert [f["key"] for f in env.index.files_oldest_first()] == [files[2]["key"]]

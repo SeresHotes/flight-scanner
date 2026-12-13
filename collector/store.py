@@ -5,6 +5,7 @@ Parquet (pyarrow NativeFile). Файл озера — одна маленька�
 из S3 он читается целиком одним GET: pyarrow S3FileSystem ходил отдельным range-GET
 за футером и каждой колонкой — ~0.7 с на серию против ~30 мс (замер на проде)."""
 import os
+import shutil
 from dataclasses import dataclass
 from datetime import datetime, timezone
 from pathlib import Path
@@ -35,6 +36,13 @@ class LocalStore:
 
     def open_input_file(self, key: str) -> pa.NativeFile:
         return pa.memory_map(str(self.root / key), "r")
+
+    def free_bytes(self) -> Optional[int]:
+        """Свободно на файловой системе озера (ретеншн по LAKE_MIN_FREE_GB)."""
+        try:
+            return shutil.disk_usage(self.root).free
+        except FileNotFoundError:
+            return None
 
     def list(self, prefix: str) -> List[ObjectInfo]:
         base = self.root / prefix
@@ -73,6 +81,9 @@ class S3Store:
 
     def put_bytes(self, key: str, data: bytes) -> None:
         self._s3.put_object(Bucket=self.bucket, Key=key, Body=data)
+
+    def free_bytes(self) -> Optional[int]:
+        return None  # бакет: потолок задаёт LAKE_MAX_GB
 
     def open_input_file(self, key: str) -> pa.NativeFile:
         body = self._s3.get_object(Bucket=self.bucket, Key=key)["Body"].read()
