@@ -60,6 +60,10 @@ CREATE TABLE IF NOT EXISTS cities (
 """
 
 
+# Обычный файл серии: <A>-<B>__<дни>__<время>Z.parquet — ровно два «__» (с параметрами — три).
+_PLAIN_SQL = "(length(key) - length(replace(key, '__', ''))) = 4 AND key NOT LIKE '%.compact.parquet'"
+
+
 def utcnow() -> datetime:
     return datetime.now(timezone.utc)
 
@@ -257,21 +261,64 @@ class Index:
         return [{"key": r["key"], "created_at": r["created_at"], "bytes": int(r["bytes"])} for r in rows]
 
     def files_by_day(self) -> List[Dict[str, Any]]:
-        """Файлы озера по дням загрузки (UTC, по created_at): число, байты, сколько уплотнено."""
+        """Файлы озера по дням загрузки (UTC, по created_at): число, байты, сколько уплотнено
+        (repack или склейка)."""
         with self._lock:
             rows = self._conn.execute(
                 "SELECT substr(created_at, 1, 10) AS day, COUNT(*) AS n, COALESCE(SUM(bytes), 0) AS b, "
-                "COALESCE(SUM(repacked = 1), 0) AS r FROM files GROUP BY day ORDER BY day").fetchall()
+                "COALESCE(SUM(repacked IN (1, 3)), 0) AS r FROM files GROUP BY day ORDER BY day").fetchall()
         return [{"day": r["day"], "files": int(r["n"]), "bytes": int(r["b"]), "repacked": int(r["r"])}
                 for r in rows]
 
-    def files_to_repack(self, before: str, limit: int) -> List[str]:
-        """Ещё не уплотнённые файлы, загруженные раньше before (ISO), старейшие первыми."""
+    def files_to_repack(self, before: str, limit: int, skip_plain: bool = False) -> List[str]:
+        """Ещё не уплотнённые файлы, загруженные раньше before (ISO), старейшие первыми.
+        skip_plain — без обычных файлов серий (их склеит collector/compact.py)."""
+        cond = f" AND NOT ({_PLAIN_SQL})" if skip_plain else ""
         with self._lock:
             rows = self._conn.execute(
-                "SELECT key FROM files WHERE repacked=0 AND created_at < ? ORDER BY created_at LIMIT ?",
+                f"SELECT key FROM files WHERE repacked=0 AND created_at < ?{cond} ORDER BY created_at LIMIT ?",
                 (before, int(limit))).fetchall()
         return [r["key"] for r in rows]
+
+    def compact_day_files(self, before_day: str) -> Optional[Tuple[str, List[Tuple[str, int]]]]:
+        """Первый (самый старый) день загрузки раньше before_day, где есть нескленные обычные
+        файлы серий (без параметров): (день, [(ключ, байт)]). None — склеивать нечего."""
+        with self._lock:
+            row = self._conn.execute(
+                f"SELECT key FROM files WHERE key >= 'tickets/fetched=' AND key < ? AND repacked IN (0, 1) "
+                f"AND {_PLAIN_SQL} ORDER BY key LIMIT 1", (f"tickets/fetched={before_day}",)).fetchone()
+            if not row:
+                return None
+            prefix = row["key"].split("/", 2)
+            prefix = f"{prefix[0]}/{prefix[1]}/"
+            rows = self._conn.execute(
+                f"SELECT key, bytes FROM files WHERE key >= ? AND key < ? AND repacked IN (0, 1) AND {_PLAIN_SQL} "
+                f"ORDER BY key", (prefix, prefix[:-1] + "0")).fetchall()
+        return prefix.split("=", 1)[1].rstrip("/"), [(r["key"], int(r["bytes"])) for r in rows]
+
+    def replace_with_compact(self, key: str, size: int, sources: Sequence[str]) -> None:
+        """Склеенный файл записан: он в учёт (repacked=3), серии исходных файлов читаются из
+        него (row_group=-1: строки серии ищутся по series_id), исходные — из учёта вон."""
+        if not sources:
+            return
+        with self._lock:
+            q = ",".join("?" * len(sources))
+            first, n = self._conn.execute(
+                f"SELECT MIN(created_at), MIN(observed) FROM files WHERE key IN ({q})", list(sources)).fetchone()
+            self._conn.execute(
+                "INSERT OR REPLACE INTO files (key, observed, bytes, series, created_at, repacked) "
+                "VALUES (?, ?, ?, ?, ?, 3)", (key, n or "0000-00-00", int(size), len(sources),
+                                              first or utcnow().isoformat()))
+            self._conn.execute(f"UPDATE series SET file_key=?, row_group=-1 WHERE file_key IN ({q})",
+                               [key, *sources])
+            self._conn.execute(f"DELETE FROM files WHERE key IN ({q})", list(sources))
+            self._conn.commit()
+
+    def mark_compact_failed(self, keys: Sequence[str]) -> None:
+        """Файлы не склеить (битый среди них): repacked=4 — больше не пробуем."""
+        with self._lock:
+            self._conn.executemany("UPDATE files SET repacked=4 WHERE key=?", [(k,) for k in keys])
+            self._conn.commit()
 
     def mark_repacked(self, key: str, size: int) -> None:
         with self._lock:
@@ -283,6 +330,15 @@ class Index:
         with self._lock:
             self._conn.execute("UPDATE files SET repacked=2 WHERE key=?", (key,))
             self._conn.commit()
+
+    def has_file(self, key: str) -> bool:
+        with self._lock:
+            return self._conn.execute("SELECT 1 FROM files WHERE key=?", (key,)).fetchone() is not None
+
+    def files_bytes_of(self, keys: Sequence[str]) -> List[int]:
+        with self._lock:
+            q = ",".join("?" * len(keys))
+            return [int(r[0]) for r in self._conn.execute(f"SELECT bytes FROM files WHERE key IN ({q})", list(keys))]
 
     def files_bytes(self) -> int:
         with self._lock:
@@ -317,6 +373,7 @@ class Index:
         """Сверка с озером после потери индекса: файлы, которых нет в таблице,
         добавляются без серий (только для учёта объёма и ретеншна). Момент загрузки —
         из имени файла (collector.lake.parse_file_key); чужие файлы — в самый конец."""
+        from collector.compact import parse_compact_key
         from collector.lake import parse_file_key
         added = 0
         with self._lock:
@@ -324,9 +381,13 @@ class Index:
                 meta = parse_file_key(key)
                 day = meta["day"] if meta else "0000-00-00"
                 created = meta["observed"].isoformat() if meta else "0000-00-00T00:00:00+00:00"
+                packed = 0
+                cmeta = None if meta else parse_compact_key(key)
+                if cmeta:  # склеенный файл: день загрузки — из пути
+                    day, created, packed = cmeta["fetched"], cmeta["fetched"] + "T00:00:00+00:00", 3
                 cur = self._conn.execute(
-                    "INSERT OR IGNORE INTO files (key, observed, bytes, series, created_at) VALUES (?, ?, ?, 0, ?)",
-                    (key, day, int(size), created))
+                    "INSERT OR IGNORE INTO files (key, observed, bytes, series, created_at, repacked) "
+                    "VALUES (?, ?, ?, 0, ?, ?)", (key, day, int(size), created, packed))
                 added += cur.rowcount
             self._conn.commit()
         return added

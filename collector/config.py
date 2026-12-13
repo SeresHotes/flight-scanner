@@ -46,6 +46,9 @@ class Settings:
     # Уплотнение (collector/repack.py): файлы старше этого переписываются без ссылок на
     # покупку. 0 — выключено.
     repack_after_hours: float = field(default_factory=lambda: _float("LAKE_REPACK_AFTER_HOURS", 48.0))
+    # Склейка (collector/compact.py): обычные файлы серий дня загрузки и города — одним файлом,
+    # когда с конца дня прошло столько часов (такие файлы repack не трогает). 0 — выключено.
+    compact_after_hours: float = field(default_factory=lambda: _float("LAKE_COMPACT_AFTER_HOURS", 48.0))
     # Ops-метрики в озеро (collector/metrics.py): интервал строки, через сколько строк
     # дописывать файл часа (перезапись маленького файла — дёшево, задержка графиков ≈ 2 мин),
     # интервал снимка покрытия coverage/latest.parquet. METRICS_ENABLED=0 — выключить.

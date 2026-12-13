@@ -289,6 +289,7 @@ def test_repack_drops_links_keeps_row_groups(env):
     files = env.index.files_oldest_first()
     before = {s: env.writer.read(*_placement(env, *s)) for s in [("MOW", None, "2026-10-15"), ("MOW", "SEL", "2026-10-15")]}
     assert all(t["link"] for ts in before.values() for t in ts)
+    env.settings.compact_after_hours = 0              # иначе обычные файлы ждут склейки
     assert env.run_repack() == 0                      # ещё свежие
     later = datetime.now(timezone.utc) + timedelta(hours=49)
     env._now = lambda: later
@@ -344,3 +345,124 @@ def test_retention_keeps_disk_free(env):
     env.store.free_bytes = lambda: 9 * 1024 ** 3      # не хватает ~1 ГБ: удаляется всё, что старше 2 суток
     assert env.run_retention() == [files[0]["key"], files[1]["key"]]
     assert [f["key"] for f in env.index.files_oldest_first()] == [files[2]["key"]]
+
+
+def _lake_rows(root, keys):
+    import pyarrow as pa
+    import pyarrow.parquet as pq
+    rows = []
+    for k in keys:
+        meta = lake.parse_file_key(k)
+        t = pq.ParquetFile(root / k).read()
+        for r in t.to_pylist():
+            rows.append({**r, "link": None, "observed_at": meta["observed"].isoformat(timespec="seconds")})
+    return sorted(rows, key=lambda r: json.dumps(r, sort_keys=True))
+
+
+def _two_snapshot_day(env):
+    """Два прохода за один день загрузки (5 дней назад): MOW→ANY окном, MOW→SEL, пустой LED,
+    плюс серия с коридором цен. Возвращает момент первого прохода."""
+    day0 = (datetime.now(timezone.utc) - timedelta(days=5)).replace(hour=8, minute=0, second=0, microsecond=0)
+    for h in (0, 2):
+        env._now = lambda m=day0 + timedelta(hours=h): m
+        env.submit(SeriesRequest("MOW", None, "2026-10-15", day_to="2026-10-16"), client="crawl", ttl_seconds=0)
+        env.submit(SeriesRequest("MOW", "SEL", "2026-10-15"), client="crawl", ttl_seconds=0)
+        env.submit(SeriesRequest("LED", None, "2026-10-15"), client="crawl", ttl_seconds=0)   # пусто
+        _run(env)
+    env.submit(SeriesRequest("MOW", "SEL", "2026-10-15", value_max=99999), client="crawl", ttl_seconds=0)
+    _run(env)
+    return day0
+
+
+def test_compact_merges_day_of_city(env, monkeypatch):
+    """Склейка: обычные файлы дня загрузки и города — один файл с теми же строками (без ссылок),
+    снимки (и пустые) — в метаданных; файлы с параметрами не трогаются; серии читаются."""
+    from collector import compact
+    monkeypatch.setattr(compact, "SMALL_CITY_BYTES", 0)   # все города — «крупные»
+    root = Path(env.settings.lake_local_root)
+    day0 = _two_snapshot_day(env)
+    keys = [f["key"] for f in env.index.files_oldest_first()]
+    plain = [k for k in keys if compact.group_of(k)]
+    params = [k for k in keys if not compact.group_of(k)]
+    assert len(plain) == 6 and len(params) == 1
+    before_rows = _lake_rows(root, [k for k in plain if "/origin=MOW/" in k])
+    latest = env.writer.read(*_placement(env, "MOW", "SEL", "2026-10-15"))
+
+    env._now = lambda: day0 + timedelta(hours=40)       # день ещё не «остыл»
+    assert env.run_compact() == 0
+    env._now = lambda: day0 + timedelta(hours=70)
+    assert env.run_compact() == 2                       # MOW и LED
+    assert env.run_compact() == 0
+    fetched = day0.date().isoformat()
+    mow, led = compact.compact_key(fetched, "MOW"), compact.compact_key(fetched, "LED")
+    left = sorted(f["key"] for f in env.index.files_oldest_first())
+    assert left == sorted([mow, led, *params])
+    assert sorted(str(p.relative_to(root)) for p in root.rglob("*.parquet")) == left
+    assert _lake_rows(root, []) == [] and before_rows
+    import pyarrow.parquet as pq
+    got = sorted(pq.ParquetFile(root / mow).read().to_pylist(), key=lambda r: json.dumps(r, sort_keys=True))
+    assert got == before_rows
+    snaps = compact.read_meta(str(root / mow))["snapshots"]
+    assert len(snaps) == 4 and {s["destination"] for s in snaps} == {None, "SEL"}
+    assert {(s["day"], s["day_to"]) for s in snaps if s["destination"] is None} == {("2026-10-15", "2026-10-16")}
+    assert len(compact.read_meta(str(root / led))["snapshots"]) == 2
+    # серия — из склеенного файла по series_id
+    assert env.index.get("MOW", "SEL", "2026-10-15", "")["row_group"] == -1
+    row = env.index.get("MOW", "SEL", "2026-10-15", "")
+    key = lambda t: json.dumps(t, sort_keys=True)     # порядок в склеенном — по рейсам
+    assert sorted(env._load(row), key=key) == sorted(({**t, "link": None} for t in latest), key=key)
+    usage = env.index.files_by_day()
+    assert sum(d["files"] for d in usage) == 3 and sum(d["repacked"] for d in usage) == 2
+    assert {f["key"]: f["bytes"] for f in env.index.files_oldest_first()}[mow] == (root / mow).stat().st_size
+    # потерянный индекс: склеенный файл узнаётся по имени
+    idx = Index(":memory:")
+    idx.import_files((str(p.relative_to(root)), p.stat().st_size) for p in root.rglob("*.parquet"))
+    imported = {f["key"]: f for f in idx.files_oldest_first()}
+    assert imported[mow]["created_at"].startswith(fetched)
+    assert idx.compact_day_files("9999-01-01") is None
+
+
+def test_compact_small_cities_share_file(env):
+    """Мелкие города дня — одним общим файлом: строки по городам, снимки с городом в метаданных."""
+    from collector import compact
+    import pyarrow.parquet as pq
+    root = Path(env.settings.lake_local_root)
+    day0 = _two_snapshot_day(env)
+    plain = [f["key"] for f in env.index.files_oldest_first() if compact.group_of(f["key"])]
+    before_rows = _lake_rows(root, plain)
+    env._now = lambda: day0 + timedelta(hours=70)
+    assert env.run_compact() == 1
+    shared = compact.compact_key(day0.date().isoformat(), compact.SMALL)
+    assert compact.parse_compact_key(shared) == {"fetched": day0.date().isoformat(), "origin": compact.SMALL}
+    assert sum(1 for f in env.index.files_oldest_first() if compact.group_of(f["key"])) == 0
+    assert not (root / "tickets" / f"fetched={day0.date().isoformat()}" / "origin=LED").exists()   # пустая папка убрана
+    t = pq.ParquetFile(root / shared).read()
+    got = sorted(t.to_pylist(), key=lambda r: json.dumps(r, sort_keys=True))
+    assert got == before_rows
+    origins = t.column("origin").to_pylist()
+    assert origins == sorted(origins)
+    snaps = compact.read_meta(str(root / shared))["snapshots"]
+    assert sorted({s["origin"] for s in snaps}) == ["LED", "MOW"] and len(snaps) == 6
+    row = env.index.get("MOW", "SEL", "2026-10-15", "")
+    assert row["file_key"] == shared and len(env._load(row)) == 837
+
+
+def test_compact_resumes_after_crash(env):
+    """Склеенный файл уже в учёте, а исходные остались (обрыв перед удалением) — их просто
+    удаляем, склеенный не перезаписываем."""
+    from collector import compact
+    root = Path(env.settings.lake_local_root)
+    day0 = (datetime.now(timezone.utc) - timedelta(days=5)).replace(hour=8, minute=0, second=0, microsecond=0)
+    env._now = lambda: day0
+    env.submit(SeriesRequest("MOW", "SEL", "2026-10-15"), client="crawl")
+    _run(env)
+    key = env.index.files_oldest_first()[0]["key"]
+    data = (root / key).read_bytes()
+    env._now = lambda: day0 + timedelta(hours=70)
+    assert env.run_compact() == 1
+    (root / key).parent.mkdir(parents=True, exist_ok=True)
+    (root / key).write_bytes(data)
+    env.index.import_files([(key, len(data))])
+    assert env.run_compact() == 0
+    assert not (root / key).exists()
+    assert [f["key"] for f in env.index.files_oldest_first()] == [compact.compact_key(day0.date().isoformat(), compact.SMALL)]

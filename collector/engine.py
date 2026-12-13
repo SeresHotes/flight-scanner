@@ -16,13 +16,15 @@ import uuid
 from collections import Counter
 from dataclasses import dataclass, field
 from datetime import date, datetime, timedelta, timezone
-from typing import Any, Dict, List, Optional
+from typing import Any, Dict, List, Optional, Tuple
 
 import requests
 
 from collector.index import Index, series_key, utcnow
 from collector.lake import LakeWriter, TICKETS_PREFIX, series_table
 from collector.ratelimit import RateLimiter
+from core.series_arrow import tickets_from_table
+from collector import compact
 from collector.repack import repack_bytes
 from core import graphql_api
 
@@ -302,6 +304,9 @@ class Engine:
         if not row or int(row.get("tickets") or 0) == 0 or not row.get("file_key"):
             return series_table([], 0, "") if as_table else []
         file_key, row_group = row["file_key"], int(row["row_group"] or 0)
+        if row_group < 0:  # склеенный файл: строки серии — по series_id
+            table = self.writer.read_compact_table(file_key, int(row["id"]), row["search_date"])
+            return table if as_table else tickets_from_table(table)
         return self.writer.read_table(file_key, row_group) if as_table else self.writer.read(file_key, row_group)
 
     # ------------------------------ worker ---------------------------------
@@ -492,6 +497,7 @@ class Engine:
                     self.refresh_bucket_stats()
                 if self._clock() - self._last_repack >= REPACK_INTERVAL:
                     self._last_repack = self._clock()
+                    self.run_compact()
                     self.run_repack()
             except Exception as e:
                 print(f"[collector] housekeeping: {e!r}")
@@ -556,7 +562,7 @@ class Engine:
         t0 = time.monotonic()
         done = saved = 0
         while time.monotonic() - t0 < budget_seconds:
-            keys = self.index.files_to_repack(before, 100)
+            keys = self.index.files_to_repack(before, 100, skip_plain=self.settings.compact_after_hours > 0)
             if not keys:
                 break
             for key in keys:
@@ -579,6 +585,90 @@ class Engine:
             self.counters.inc("files_repacked", done)
             self.counters.inc("repack_saved_bytes", saved)
         return done
+
+    def run_compact(self, budget_seconds: float = 30.0) -> int:
+        """Склеивает обычные файлы дней загрузки, кончившихся раньше чем LAKE_COMPACT_AFTER_HOURS
+        назад (collector/compact.py): день за днём, в дне — крупные города по одному, мелкие
+        (меньше SMALL_CITY_BYTES за день) — одним общим файлом; пока не выйдет budget_seconds
+        (начатый файл доделывается). Возвращает число записанных склеенных файлов."""
+        hours = self.settings.compact_after_hours
+        if hours <= 0:
+            return 0
+        before_day = (self._now() - timedelta(hours=hours)).date().isoformat()
+        t0 = time.monotonic()
+        written = 0
+        while time.monotonic() - t0 < budget_seconds and not self._stop.is_set():
+            found = self.index.compact_day_files(before_day)
+            if not found:
+                break
+            day, files = found
+            by_dir: Dict[str, List[Tuple[str, int]]] = {}
+            bad = []
+            for key, size in files:
+                g = compact.group_of(key)
+                if g is None or g[0] != day:
+                    bad.append(key)
+                else:
+                    by_dir.setdefault(g[1], []).append((key, size))
+            if bad:
+                self.index.mark_compact_failed(bad)
+                continue
+            small: List[str] = []
+            out_of_time = False
+            for origin, items in sorted(by_dir.items()):
+                keys = [k for k, _ in items]
+                target = compact.compact_key(day, origin)
+                if self.index.has_file(target):
+                    self._drop_compacted(keys)      # склейка прервалась после записи файла
+                elif sum(sz for _, sz in items) < compact.SMALL_CITY_BYTES:
+                    small.extend(keys)
+                else:
+                    written += self._compact_group(target, keys, shared=False)
+                    if time.monotonic() - t0 >= budget_seconds or self._stop.is_set():
+                        out_of_time = True
+                        break
+            if out_of_time or not small:
+                continue
+            target = compact.compact_key(day, compact.SMALL)
+            if self.index.has_file(target):
+                self._drop_compacted(small)
+            else:
+                written += self._compact_group(target, small, shared=True)
+        return written
+
+    def _drop_compacted(self, keys: List[str]) -> None:
+        """Исходные файлы уже внутри склеенного (его запись и учёт прошли, удаление — нет)."""
+        self.store.delete(keys)
+        self.index.delete_files(keys)
+
+    def _compact_group(self, target: str, keys: List[str], shared: bool) -> int:
+        """Склеенный файл в озеро → индекс на него → исходные удаляются. Сбой — битые
+        исходные (или все, если битых не нашлось) больше не склеиваются."""
+        try:
+            data, _ = compact.build([(k, lambda k=k: self.store.open_input_file(k)) for k in keys], shared=shared)
+            before = sum(self.index.files_bytes_of(keys))
+            self.store.put_bytes(target, data)
+            self.index.replace_with_compact(target, len(data), keys)
+            self.store.delete(keys)
+        except Exception as e:
+            self.counters.inc("compact_errors")
+            print(f"[collector] склейка {target}: {e!r}")
+            self.index.mark_compact_failed(self._unreadable(keys) or keys)
+            return 0
+        self.counters.inc("files_compacted", len(keys))
+        self.counters.inc("compact_saved_bytes", max(before - len(data), 0))
+        return 1
+
+    def _unreadable(self, keys: List[str]) -> List[str]:
+        import pyarrow.parquet as pq
+        bad = []
+        for k in keys:
+            try:
+                with self.store.open_input_file(k) as f:
+                    pq.ParquetFile(f).read()
+            except Exception:
+                bad.append(k)
+        return bad
 
     # -------------------------------- stats --------------------------------
 
