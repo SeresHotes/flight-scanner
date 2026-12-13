@@ -41,12 +41,19 @@ const WD = ['Пн', 'Вт', 'Ср', 'Чт', 'Пт', 'Сб', 'Вс']
 const scaled = (series: Series[], unit: ChartUnit) => (unit === 'pct' ? toPct(series) : series)
 
 // Последняя цена серии, первая и изменение.
-export function summary(s: Series): { last: number | null; first: number | null; diff: number | null } {
+export function summary(s: Series): { last: number | null; first: number | null; diff: number | null; min: number | null; max: number | null } {
   const vals = s.points.filter((p) => p.v !== null)
   const lastP = s.points[s.points.length - 1]
   const last = lastP && lastP.v !== null ? lastP.v : null
   const first = vals.length ? vals[0].v : null
-  return { last, first, diff: last !== null && first !== null ? last - first : null }
+  const vs = vals.map((p) => p.v as number)
+  return {
+    last,
+    first,
+    diff: last !== null && first !== null ? last - first : null,
+    min: vs.length ? Math.min(...vs) : null,
+    max: vs.length ? Math.max(...vs) : null,
+  }
 }
 
 function Delta({ diff, first }: { diff: number | null; first: number | null }) {
@@ -64,6 +71,8 @@ function Delta({ diff, first }: { diff: number | null; first: number | null }) {
 export function GridView({ series, format, unit, onPick }: ViewProps & { onPick?: (id: string) => void }) {
   // в «рядом» каждая карточка подписана — цвет один на всех
   const sc = useMemo(() => scaled(series, unit).map((s) => (series.length > PALETTE.length ? { ...s, color: PALETTE[0] } : s)), [series, unit])
+  // время — общее (моменты снимков совпадают по горизонтали), шкала цен — своя у каждого дня:
+  // с общей один дорогой день сплющивает линии остальных
   const dom = useMemo(() => domains(sc, format), [sc, format])
   return (
     <div className="dyn-grid-view">
@@ -77,7 +86,7 @@ export function GridView({ series, format, unit, onPick }: ViewProps & { onPick?
               <b>{sm.last !== null ? money(sm.last) : '—'}</b>
               <Delta diff={sm.diff} first={sm.first} />
             </div>
-            <PriceChart series={[s]} format={format} unit={unit} mini height={130} xDomain={dom?.x} yDomain={dom?.y} emptyText="нет билетов" />
+            <PriceChart series={[s]} format={format} unit={unit} mini height={130} xDomain={dom?.x} emptyText="нет билетов" />
           </div>
         )
       })}
@@ -158,7 +167,7 @@ export function CalendarView({ series, onPick, picked }: { series: Series[]; onP
       <div className="dyn-cal-legend">
         Цвет — цена в последнем снимке: <span className="sw" style={{ background: heatColor(hi, lo, hi) }} /> дороже
         <span className="sw" style={{ background: heatColor((lo + hi) / 2, lo, hi) }} />
-        <span className="sw" style={{ background: heatColor(lo, lo, hi) }} /> дешевле · линия — как менялась цена дня
+        <span className="sw" style={{ background: heatColor(lo, lo, hi) }} /> дешевле · под ценой — минимум и максимум за историю, линия — как менялась цена дня
       </div>
       {months.map((ym) => {
         const [y, m] = ym.split('-').map(Number)
@@ -185,6 +194,12 @@ export function CalendarView({ series, onPick, picked }: { series: Series[]; onP
                     {sm.last === lo && <span className="star" title="Дешевле всего">★</span>}
                     <b className="full">{sm.last !== null ? money(sm.last) : '—'}</b>
                     <b className="short">{sm.last !== null ? short(sm.last) : '—'}</b>
+                    {sm.min !== null && sm.max !== null && sm.max > sm.min && (
+                      <span className="rng" title="Самая низкая и самая высокая цена дня за историю">
+                        <span className="full">{money(sm.min)} – {money(sm.max)}</span>
+                        <span className="short">{short(sm.min)}–{short(sm.max)}</span>
+                      </span>
+                    )}
                     <Sparkline series={{ ...s, color: sm.last !== null ? heatInk(sm.last, lo, hi) : '#e8ecf3' }} />
                     <Delta diff={sm.diff} first={sm.first} />
                   </button>

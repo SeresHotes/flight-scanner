@@ -692,7 +692,9 @@ select:disabled{opacity:.4}
 .dyn-heat-mode button{flex:0 1 auto;padding:4px 10px;font-size:12px}
 .dyn-cal-cell .dn,.dyn-cal-cell .dyn-delta{color:inherit;opacity:.75}
 .dyn-cal-cell b.short{display:none}
-@media(max-width:620px){.dyn-cal-cell b.full{display:none}.dyn-cal-cell b.short{display:block}}
+.dyn-cal-cell .rng{font-size:10.5px;opacity:.75;font-variant-numeric:tabular-nums;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
+.dyn-cal-cell .rng .short{display:none}
+@media(max-width:620px){.dyn-cal-cell b.full,.dyn-cal-cell .rng .full{display:none}.dyn-cal-cell b.short{display:block}.dyn-cal-cell .rng .short{display:inline}.dyn-cal-cell .rng{font-size:9px}}
 .dyn-ptable{border-collapse:separate;border-spacing:0;font-size:12.5px;font-variant-numeric:tabular-nums}
 .dyn-ptable th,.dyn-ptable td{padding:6px 10px;border-bottom:1px solid var(--line);white-space:nowrap;text-align:right}
 .dyn-ptable thead th{position:sticky;top:0;background:var(--panel2);color:var(--muted);font-weight:600;font-size:11.5px;z-index:1}
