@@ -12,6 +12,12 @@
 		reverse_proxy dynamics:8002
 	}
 
+	# Объём озера (страница /lake) — из индекса коллектора.
+	handle /api/lake {
+		rewrite * /v1/lake/usage
+		reverse_proxy collector:8001
+	}
+
 	# Остальной API — на контейнер planner (имя сервиса в compose-сети). reverse_proxy сохраняет
 	# путь, бэкенд ждёт префикс /api (роуты объявлены как /api/...), поэтому не стрипаем.
 	handle /api/* {

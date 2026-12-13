@@ -745,3 +745,13 @@ select:disabled{opacity:.4}
   .dyn-ch-v{flex-basis:100%;padding-left:19px}
 }
 .dyn-cal-legend>span .sw{vertical-align:-2px;margin:0 2px}
+.lake-stats{margin:0 0 12px}
+.lake-note{font-size:13px;color:var(--muted);margin:0 4px 14px}
+.lake-days{background:var(--panel);border:1px solid var(--line);border-radius:16px;padding:10px 14px;display:flex;flex-direction:column;gap:4px}
+.lake-day{display:grid;grid-template-columns:96px 1fr 72px 96px;align-items:center;gap:10px;font-size:13px;font-variant-numeric:tabular-nums}
+.lake-d{color:var(--muted);white-space:nowrap}
+.lake-bar{height:10px;background:var(--panel2);border-radius:5px;overflow:hidden}
+.lake-bar i{display:block;height:100%;background:#3987e5;border-radius:5px}
+.lake-day b{text-align:right;font-weight:600}
+.lake-f{text-align:right;color:var(--muted);font-size:12px}
+@media(max-width:620px){.lake-day{grid-template-columns:72px 1fr 64px}.lake-f{display:none}}

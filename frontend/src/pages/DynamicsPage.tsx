@@ -222,7 +222,8 @@ export function DynamicsPage() {
         <h1>📈 Динамика цены</h1>
         <div className="sub">
           Как менялась цена билета, если смотреть её в разные дни: по всем снимкам, что коллектор сохранил в озере.{' '}
-          <Link to="/" className="dyn-back">← Планировщик</Link>
+          <Link to="/" className="dyn-back">← Планировщик</Link>{' '}
+          <Link to="/lake" className="dyn-back">Озеро →</Link>
         </div>
       </header>
 

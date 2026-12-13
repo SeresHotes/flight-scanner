@@ -252,6 +252,14 @@ class Index:
                     "SELECT key, created_at, bytes FROM files ORDER BY created_at, key").fetchall()
         return [{"key": r["key"], "created_at": r["created_at"], "bytes": int(r["bytes"])} for r in rows]
 
+    def files_by_day(self) -> List[Dict[str, Any]]:
+        """Файлы озера по дням загрузки (UTC, по created_at): число и байты."""
+        with self._lock:
+            rows = self._conn.execute(
+                "SELECT substr(created_at, 1, 10) AS day, COUNT(*) AS n, COALESCE(SUM(bytes), 0) AS b "
+                "FROM files GROUP BY day ORDER BY day").fetchall()
+        return [{"day": r["day"], "files": int(r["n"]), "bytes": int(r["b"])} for r in rows]
+
     def files_bytes(self) -> int:
         with self._lock:
             return int(self._conn.execute("SELECT COALESCE(SUM(bytes), 0) FROM files").fetchone()[0])
