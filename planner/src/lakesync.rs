@@ -218,7 +218,15 @@ impl LocalLake {
 impl Lake for LocalLake {
     fn list(&self, prefix: &str) -> Result<Vec<String>, String> {
         let mut out = Vec::new();
-        let mut stack = vec![self.root.clone()];
+        // обход — от каталога префикса, а не от корня: динамика листает по дню загрузки и
+        // городу (`tickets/fetched=<день>/origin=X/`), а от корня каждый такой вызов обходил
+        // всё озеро (десятки тысяч файлов) — время запроса росло вместе с озером
+        let dir = prefix.rfind('/').map(|i| &prefix[..i]).unwrap_or("");
+        if dir.split('/').any(|seg| seg == "..") {
+            return Err(format!("{prefix}: выход за пределы озера"));
+        }
+        let start = if dir.is_empty() { self.root.clone() } else { self.root.join(dir) };
+        let mut stack = vec![start];
         while let Some(dir) = stack.pop() {
             let Ok(rd) = std::fs::read_dir(&dir) else { continue };
             for e in rd.flatten() {
@@ -561,6 +569,25 @@ mod tests {
         assert_eq!((s.needed, s.applied), (2, 2));
         assert_eq!(store.select(&["MOW".into()], &[], &[], d, d, 100).unwrap().len(), 2);
         assert_eq!(store.series_in(&["LED".into()], d, d).get(&("LED".to_string(), day.clone())), Some(&0));
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn local_list_walks_only_prefix_dir() {
+        let root = std::env::temp_dir().join(format!("lake-list-{}", uuid::Uuid::new_v4()));
+        for k in ["tickets/fetched=2026-12-01/origin=MOW/a.parquet", "tickets/fetched=2026-12-01/origin=MOWX/b.parquet", "tickets/fetched=2026-12-02/origin=MOW/c.parquet", "coverage/x.json"] {
+            let p = root.join(k);
+            std::fs::create_dir_all(p.parent().unwrap()).unwrap();
+            std::fs::write(p, b"x").unwrap();
+        }
+        let lake = LocalLake::new(&root.to_string_lossy());
+        assert_eq!(lake.list("tickets/fetched=2026-12-01/origin=MOW/").unwrap(), vec!["tickets/fetched=2026-12-01/origin=MOW/a.parquet"]);
+        // префикс — середина имени: каталог выше, фильтр по началу ключа
+        assert_eq!(lake.list("tickets/fetched=2026-12-01/origin=MOW").unwrap().len(), 2);
+        assert_eq!(lake.list("tickets/fetched=2026-12").unwrap().len(), 3);
+        assert_eq!(lake.list("").unwrap().len(), 4);
+        assert!(lake.list("tickets/fetched=2026-12-09/origin=MOW/").unwrap().is_empty());
+        assert!(lake.list("../x/").is_err());
         std::fs::remove_dir_all(root).unwrap();
     }
 }

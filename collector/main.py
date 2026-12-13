@@ -23,7 +23,7 @@ from fastapi import FastAPI, HTTPException, Response
 from pydantic import BaseModel, Field
 
 from collector.config import Settings
-from collector.engine import Engine, NotReady, SeriesRequest
+from collector.engine import GIB, Engine, NotReady, SeriesRequest
 from collector.index import Index
 from collector.metrics import Metrics
 from collector.store import make_store
@@ -199,6 +199,14 @@ def create_app(engine: Optional[Engine] = None, settings: Optional[Settings] = N
     def crawler_state_put(payload: Dict[str, Any]) -> Dict[str, Any]:
         eng().index.set_kv("crawler_state", payload)
         return {"ok": True}
+
+    @app.get("/v1/lake/usage")
+    def lake_usage() -> Dict[str, Any]:
+        """Объём озера по индексу: всего, потолок ретеншна (LAKE_MAX_GB) и по дням загрузки (UTC)."""
+        e = eng()
+        days = e.index.files_by_day()
+        return {"bytes": sum(d["bytes"] for d in days), "files": sum(d["files"] for d in days),
+                "max_bytes": int(e.settings.lake_max_gb * GIB), "days": days}
 
     @app.get("/v1/lake/files")
     def lake_files(since: Optional[str] = None) -> Dict[str, Any]:

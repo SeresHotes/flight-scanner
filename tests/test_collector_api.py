@@ -116,3 +116,14 @@ def test_lake_files_and_file_for_tickets_store(client):
     later = client.get("/v1/lake/files", params={"since": "2999-01-01T00:00:00+00:00"}).json()
     assert later["count"] == 0
     assert client.get("/v1/lake/files", params={"since": files["files"][0]["created_at"]}).json()["count"] == 2  # + файл окна
+
+
+def test_lake_usage_by_day(client):
+    """Объём озера для страницы /lake: всего, потолок и по дням загрузки."""
+    assert client.get("/v1/lake/usage").json()["bytes"] == 0
+    client.post("/v1/fetch", json={"origin": "MOW", "day": "2026-10-15", "wait": 10})
+    client.post("/v1/fetch", json={"origin": "MOW", "destination": "SEL", "day": "2026-10-15", "wait": 10})
+    u = client.get("/v1/lake/usage").json()
+    assert u["files"] == 2 and u["bytes"] > 0 and u["max_bytes"] > u["bytes"]
+    assert len(u["days"]) == 1 and len(u["days"][0]["day"]) == 10
+    assert u["days"][0]["files"] == 2 and u["days"][0]["bytes"] == u["bytes"]
