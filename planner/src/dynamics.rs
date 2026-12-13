@@ -44,7 +44,7 @@ use serde_json::{json, Value};
 use crate::flightcols::str_col;
 use crate::lakestore::{parse_file_key, read_lake_parquet, FileMeta, LakeCols};
 use crate::lakesync::{lake_from_env, Lake};
-use crate::segments::{booking_link, city_info};
+use crate::segments::{booking_link, booking_url, city_info};
 
 /// Сколько дней вылета подряд можно смотреть разом (календарь на месяц).
 pub const MAX_DAYS: i64 = 31;
@@ -62,7 +62,9 @@ const FILE_CACHE_ROWS: usize = 600_000;
 const TAIL_BYTES: u64 = 64 * 1024;
 /// Соседние диапазоны колонок с зазором меньше этого качаются одним запросом.
 const RANGE_GAP: u64 = 16 * 1024;
-/// Колонки схемы озера, нужные динамике (ссылка, пересадки, служебные — нет).
+/// Колонки схемы озера, нужные динамике (пересадки, служебные — нет). Ссылка на билет
+/// (`link`) — отдельно: только вместе с фильтром по прилёту (`read_parts`), у подходящих строк;
+/// она есть лишь в свежих файлах (при склейке обнуляется — там колонка почти пустая).
 const COLUMNS: [&str; 16] = [
     "search_date", "origin", "destination", "origin_airport", "destination_airport", "departure_at", "arrival_at", "duration", "transfers", "airline", "flight_number", "price", "chain_json", "legs_json", "baggage_known", "baggage_included",
 ];
@@ -115,7 +117,8 @@ pub struct Flight {
     pub via: Vec<String>,
     pub origin_airport: Option<String>,
     pub destination_airport: Option<String>,
-    /// Поиск на Aviasales на день вылета.
+    /// Aviasales: этот билет (самый дешёвый в последнем снимке, пока ссылка хранится — до
+    /// склейки файла), иначе поиск на день вылета.
     pub link: Option<String>,
 }
 
@@ -184,7 +187,8 @@ fn rows_where(origin: &str, origin_city: &str, destination: &str, cols: &LakeCol
         let via: Vec<String> = if chain.len() > 2 { chain[1..chain.len() - 1].to_vec() } else { Vec::new() };
         let key = format!("{}|{}|{}", chain.join(">"), dep, flights.join(","));
         let bag = if cols.known[r] { i8::from(cols.included[r]) } else { -1 };
-        let link = Some(booking_link(t.origin.as_deref().unwrap_or(origin_city), t.destination.as_deref().unwrap_or(destination), &dep));
+        // ссылка на этот билет (свежий файл), иначе — поиск на день вылета
+        let link = booking_url(t.link.as_deref()).or_else(|| Some(booking_link(t.origin.as_deref().unwrap_or(origin_city), t.destination.as_deref().unwrap_or(destination), &dep)));
         let flight = Flight {
             day: day.to_string(),
             departure_at: dep,
@@ -407,7 +411,7 @@ fn read_parts(lake: &dyn Lake, key: &str, from: NaiveDate, to: NaiveDate, compac
     let schema = meta.file_metadata().schema_descr();
     let schema_cols = schema.num_columns();
     let leaf_names: Vec<String> = (0..schema_cols).map(|i| schema.column(i).name().to_string()).collect();
-    let wanted = |name: &str| COLUMNS.contains(&name) || (compact && name == "observed_at");
+    let wanted = |name: &str| COLUMNS.contains(&name) || (compact && name == "observed_at") || (dest.is_some() && name == "link");
     let leaves: Vec<usize> = (0..schema.num_columns()).filter(|&i| wanted(schema.column(i).name())).collect();
     let day_col = (0..schema.num_columns()).find(|&i| schema.column(i).name() == "search_date");
     let origin_col = city.and_then(|_| (0..schema.num_columns()).find(|&i| schema.column(i).name() == "origin"));
@@ -623,8 +627,9 @@ fn assemble(q: &DynamicsQuery, files: &[Arc<FileRows>], failed: usize) -> Value 
             days: days.iter().map(|d| d.to_string()).collect(),
         })
         .collect();
-    // рейсы: описание — из самого свежего снимка, цена — минимум на (рейс, снимок, багаж)
-    let mut flights: HashMap<&str, (i64, &Arc<Flight>)> = HashMap::new();
+    // рейсы: описание — из самого свежего снимка (в нём — самый дешёвый билет: его ссылка),
+    // цена — минимум на (рейс, снимок, багаж)
+    let mut flights: HashMap<&str, (i64, f64, &Arc<Flight>)> = HashMap::new();
     let mut prices: HashMap<(&str, usize, i8), f64> = HashMap::new();
     for f in files {
         let Some(&si) = snap_ix.get(&f.observed) else { continue };
@@ -634,15 +639,16 @@ fn assemble(q: &DynamicsQuery, files: &[Arc<FileRows>], failed: usize) -> Value 
             }
             let p = prices.entry((key.as_str(), si, *bag)).or_insert(f64::INFINITY);
             *p = p.min(*price);
-            // в одном снимке рейс бывает у нескольких агентов с разной «основной» авиакомпанией:
-            // выбор не должен зависеть от порядка строк (в склеенном файле он другой)
-            let e = flights.entry(key.as_str()).or_insert((f.observed, flight));
-            if e.0 < f.observed || (e.0 == f.observed && flight.airline < e.1.airline) {
-                *e = (f.observed, flight);
+            // в одном снимке рейс бывает у нескольких агентов: выбор не должен зависеть от
+            // порядка строк (в склеенном файле он другой)
+            let e = flights.entry(key.as_str()).or_insert((f.observed, *price, flight));
+            let better = e.0 < f.observed || (e.0 == f.observed && (*price < e.1 || (*price == e.1 && (&flight.airline, &flight.link) < (&e.2.airline, &e.2.link))));
+            if better {
+                *e = (f.observed, *price, flight);
             }
         }
     }
-    let mut order: Vec<(&str, &Arc<Flight>)> = flights.into_iter().map(|(k, (_, f))| (k, f)).collect();
+    let mut order: Vec<(&str, &Arc<Flight>)> = flights.into_iter().map(|(k, (_, _, f))| (k, f)).collect();
     order.sort_by(|a, b| a.1.departure_at.cmp(&b.1.departure_at).then_with(|| a.1.transfers.cmp(&b.1.transfers)).then_with(|| a.0.cmp(b.0)));
     let flight_ix: HashMap<&str, usize> = order.iter().enumerate().map(|(i, (k, _))| (*k, i)).collect();
     let mut obs: Vec<(usize, usize, f64, i8)> = prices.iter().map(|((k, s, b), p)| (flight_ix[k], *s, *p, *b)).collect();
@@ -836,6 +842,7 @@ mod tests {
         let mut late = ticket("MOW", "EVN", &ds, 15000.0);
         late.departure_at = Some(format!("{ds}T18:00:00+03:00"));
         late.legs[0].departure_at = late.departure_at.clone();
+        late.link = None;
         let mut bag = ticket("MOW", "EVN", &ds, 12500.0);
         bag.baggage = Some(crate::ticket::Baggage { known: true, included: true, pieces: Some(1), kg: Some(23) });
         // снимок 1: рейс 10:00 за 10 000 и 11 000 (два агента), вечерний, чужое направление
@@ -858,6 +865,10 @@ mod tests {
         assert_eq!(flights.len(), 2);
         assert_eq!(flights[0]["flights"], json!(["SU 100"]));
         assert_eq!(flights[0]["chain"], json!(["MOWA", "ISTA", "EVNA"]));
+        // ссылка — на самый дешёвый билет последнего снимка; без ссылки в файле — поиск на день
+        assert!(flights[0]["link"].as_str().unwrap().ends_with("/search/MOWEVN?t=x12000"), "{}", flights[0]["link"]);
+        let search = flights[1]["link"].as_str().unwrap();
+        assert!(search.contains("/search/MOW") && !search.contains('?'), "{search}");
         assert!(flights[1]["departure_at"].as_str().unwrap().contains("T18:00"));
         // рейс 10:00: снимок 0 — минимум 10 000 без багажа; снимок 1 — 12 000 и 12 500 с багажом
         assert_eq!(v["obs"], json!([[0, 0, 10000.0, 0], [0, 1, 12000.0, 0], [0, 1, 12500.0, 1], [1, 0, 15000.0, 0]]));
