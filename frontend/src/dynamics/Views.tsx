@@ -167,7 +167,7 @@ export function CalendarView({ series, onPick, picked }: { series: Series[]; onP
       <div className="dyn-cal-legend">
         Цвет — цена в последнем снимке: <span className="sw" style={{ background: heatColor(hi, lo, hi) }} /> дороже
         <span className="sw" style={{ background: heatColor((lo + hi) / 2, lo, hi) }} />
-        <span className="sw" style={{ background: heatColor(lo, lo, hi) }} /> дешевле · под ценой — минимум и максимум за историю, линия — как менялась цена дня
+        <span className="sw" style={{ background: heatColor(lo, lo, hi) }} /> дешевле · под линией — минимум и максимум за историю
       </div>
       {months.map((ym) => {
         const [y, m] = ym.split('-').map(Number)
@@ -187,22 +187,34 @@ export function CalendarView({ series, onPick, picked }: { series: Series[]; onP
                 const s = byDay.get(d)
                 if (!s) return <div key={i} className="dyn-cal-cell out"><span className="dn">{+d.slice(8)}</span></div>
                 const sm = summary(s)
-                const bg = sm.last !== null ? heatColor(sm.last, lo, hi) : undefined
+                const ink = sm.last !== null ? heatInk(sm.last, lo, hi) : undefined
+                const val = (v: number) => (
+                  <>
+                    <span className="full">{money(v)}</span>
+                    <span className="short">{short(v)}</span>
+                  </>
+                )
                 return (
-                  <button key={i} className={`dyn-cal-cell ${picked === d ? 'picked' : ''} ${sm.last === lo ? 'best' : ''}`} style={{ background: bg, color: sm.last !== null ? heatInk(sm.last, lo, hi) : undefined }} onClick={() => onPick?.(d)}>
+                  <button
+                    key={i}
+                    className={`dyn-cal-cell ${picked === d ? 'picked' : ''} ${sm.last === lo ? 'best' : ''}`}
+                    style={sm.last !== null ? { background: heatColor(sm.last, lo, hi), color: ink } : undefined}
+                    onClick={() => onPick?.(d)}
+                  >
                     <span className="dn">{+d.slice(8)}</span>
                     {sm.last === lo && <span className="star" title="Дешевле всего">★</span>}
-                    <b className="full">{sm.last !== null ? money(sm.last) : '—'}</b>
-                    <b className="short">{sm.last !== null ? short(sm.last) : '—'}</b>
+                    <span className="pr">
+                      <b className="full">{sm.last !== null ? money(sm.last) : '—'}</b>
+                      <b className="short">{sm.last !== null ? short(sm.last) : '—'}</b>
+                      <Delta diff={sm.diff} first={sm.first} />
+                    </span>
+                    <Sparkline series={{ ...s, color: ink ?? '#e8ecf3' }} />
                     {sm.min !== null && sm.max !== null && sm.max > sm.min && (
-                      <span className="rng" title="Самая низкая и самая высокая цена дня за историю">
-                        <span className="full">{money(sm.min)} – {money(sm.max)}</span>
-                        <span className="short">↓{short(sm.min)}</span>
-                        <span className="short">↑{short(sm.max)}</span>
+                      <span className="mm">
+                        <span className="mn" title="Самая низкая цена дня за историю">{val(sm.min)}</span>
+                        <span className="mx" title="Самая высокая цена дня за историю">{val(sm.max)}</span>
                       </span>
                     )}
-                    <Sparkline series={{ ...s, color: sm.last !== null ? heatInk(sm.last, lo, hi) : '#e8ecf3' }} />
-                    <Delta diff={sm.diff} first={sm.first} />
                   </button>
                 )
               })}
