@@ -197,7 +197,8 @@ export function CalendarView({ series, onPick, picked }: { series: Series[]; onP
                     {sm.min !== null && sm.max !== null && sm.max > sm.min && (
                       <span className="rng" title="Самая низкая и самая высокая цена дня за историю">
                         <span className="full">{money(sm.min)} – {money(sm.max)}</span>
-                        <span className="short">{short(sm.min)}–{short(sm.max)}</span>
+                        <span className="short">↓{short(sm.min)}</span>
+                        <span className="short">↑{short(sm.max)}</span>
                       </span>
                     )}
                     <Sparkline series={{ ...s, color: sm.last !== null ? heatInk(sm.last, lo, hi) : '#e8ecf3' }} />
