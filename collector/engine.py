@@ -23,11 +23,15 @@ import requests
 from collector.index import Index, series_key, utcnow
 from collector.lake import LakeWriter, TICKETS_PREFIX, series_table
 from collector.ratelimit import RateLimiter
+from collector.repack import repack_bytes
 from core import graphql_api
 
 PRIORITY = {"app": 0, "crawl": 1}
 MAX_NETWORK_RETRIES = 3
 GIB = 1024 ** 3
+# Уплотнение — раз в минуту порцией (Engine.run_repack); свежие файлы ретеншн по месту не трогает.
+REPACK_INTERVAL = 60.0
+MIN_FREE_KEEP_HOURS = 48
 
 
 class NotReady(Exception):
@@ -183,6 +187,7 @@ class Engine:
         self._stop = threading.Event()
         self._threads: List[threading.Thread] = []
         self._last_retention = clock()
+        self._last_repack = clock()
         self.started_at = now()
         self.crawler_stats: Dict[str, Any] = {}
         self.bucket_stats: Dict[str, Any] = {}
@@ -485,6 +490,9 @@ class Engine:
                     self._last_retention = self._clock()
                     self.run_retention()
                     self.refresh_bucket_stats()
+                if self._clock() - self._last_repack >= REPACK_INTERVAL:
+                    self._last_repack = self._clock()
+                    self.run_repack()
             except Exception as e:
                 print(f"[collector] housekeeping: {e!r}")
 
@@ -509,24 +517,68 @@ class Engine:
         return self.bucket_stats
 
     def run_retention(self) -> List[str]:
-        """Озеро больше LAKE_MAX_GB → удаляем самые старые файлы до 95 % порога."""
+        """Удаляем самые старые файлы, если озеро больше LAKE_MAX_GB (до 95 % порога) или
+        на диске локального озера свободно меньше LAKE_MIN_FREE_GB (с запасом 1 ГБ; файлы
+        последних двух суток так не трогаем). Байты индекса — размер файлов; на диске
+        освобождается не больше (сжатие ZFS), недобор доберёт следующий проход."""
         max_bytes = int(self.settings.lake_max_gb * GIB)
         total = self.index.files_bytes()
-        if max_bytes <= 0 or total <= max_bytes:
+        over = total - int(max_bytes * 0.95) if max_bytes > 0 and total > max_bytes else 0
+        min_free = int(self.settings.lake_min_free_gb * GIB)
+        free = self.store.free_bytes() if min_free > 0 else None
+        short = min_free - free + GIB if free is not None and free < min_free else 0
+        if over <= 0 and short <= 0:
             return []
-        target = max_bytes * 0.95
+        keep_after = (self._now() - timedelta(hours=MIN_FREE_KEEP_HOURS)).isoformat()
         doomed: List[str] = []
+        freed = 0
         for f in self.index.files_oldest_first():
-            if total <= target:
+            if freed >= max(over, short) or (freed >= over and f["created_at"] >= keep_after):
                 break
             doomed.append(f["key"])
-            total -= int(f["bytes"])
+            freed += int(f["bytes"])
         if doomed:
             self.store.delete(doomed)
             self.index.delete_files(doomed)
             self.counters.inc("files_deleted", len(doomed))
-            print(f"[collector] ретеншн: удалено {len(doomed)} файлов, озеро {total / GIB:.1f} ГБ")
+            why = "мало места на диске" if short > 0 else "потолок LAKE_MAX_GB"
+            print(f"[collector] ретеншн ({why}): удалено {len(doomed)} файлов, "
+                  f"озеро {(total - freed) / GIB:.1f} ГБ")
         return doomed
+
+    def run_repack(self, budget_seconds: float = 20.0) -> int:
+        """Уплотняет файлы старше LAKE_REPACK_AFTER_HOURS (collector/repack.py) — не дольше
+        budget_seconds за вызов, чтобы не держать housekeeping; хвост — в следующий раз."""
+        hours = self.settings.repack_after_hours
+        if hours <= 0:
+            return 0
+        before = (self._now() - timedelta(hours=hours)).isoformat()
+        t0 = time.monotonic()
+        done = saved = 0
+        while time.monotonic() - t0 < budget_seconds:
+            keys = self.index.files_to_repack(before, 100)
+            if not keys:
+                break
+            for key in keys:
+                try:
+                    with self.store.open_input_file(key) as f:
+                        data = f.read()
+                    new = repack_bytes(data)
+                    if len(new) < len(data):
+                        self.store.put_bytes(key, new)
+                        saved += len(data) - len(new)
+                    self.index.mark_repacked(key, min(len(new), len(data)))
+                    done += 1
+                except Exception as e:  # файл пропал или битый: больше не пробуем
+                    self.counters.inc("repack_errors")
+                    print(f"[collector] уплотнение {key}: {e!r}")
+                    self.index.mark_repack_failed(key)
+                if time.monotonic() - t0 >= budget_seconds:
+                    break
+        if done:
+            self.counters.inc("files_repacked", done)
+            self.counters.inc("repack_saved_bytes", saved)
+        return done
 
     # -------------------------------- stats --------------------------------
 

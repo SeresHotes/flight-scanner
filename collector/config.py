@@ -39,6 +39,13 @@ class Settings:
     # Ретеншн озера: потолок объёма tickets/ (ниже жёсткого max_size бакета 200 ГБ).
     lake_max_gb: float = field(default_factory=lambda: _float("LAKE_MAX_GB", 180.0))
     retention_interval_seconds: int = field(default_factory=lambda: _int("LAKE_RETENTION_INTERVAL", 1800))
+    # Локальное озеро: свободного места на его файловой системе не меньше LAKE_MIN_FREE_GB —
+    # иначе ретеншн удаляет старейшие файлы (кроме последних двух суток), даже если до
+    # LAKE_MAX_GB далеко: место на диске делят с другими. 0 — не следить.
+    lake_min_free_gb: float = field(default_factory=lambda: _float("LAKE_MIN_FREE_GB", 0.0))
+    # Уплотнение (collector/repack.py): файлы старше этого переписываются без ссылок на
+    # покупку. 0 — выключено.
+    repack_after_hours: float = field(default_factory=lambda: _float("LAKE_REPACK_AFTER_HOURS", 48.0))
     # Ops-метрики в озеро (collector/metrics.py): интервал строки, через сколько строк
     # дописывать файл часа (перезапись маленького файла — дёшево, задержка графиков ≈ 2 мин),
     # интервал снимка покрытия coverage/latest.parquet. METRICS_ENABLED=0 — выключить.

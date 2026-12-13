@@ -71,6 +71,8 @@
   (`NOISE` в `frontend/src/dynamics/data.ts`).
   Объём озера — страница `/lake` (`pages/LakePage`): `GET /api/lake` → коллектор `/v1/lake/usage`
   (индекс файлов по дням загрузки, потолок `LAKE_MAX_GB`).
+  Файлы старше 48 ч коллектор уплотняет (`collector/repack.py`: `link` = null, схема и row group'ы
+  прежние) — «файл неизменяем» верно для всех колонок, кроме `link`.
 
 ## Планировщик v2 (docs/PLANNER_V2.md)
 
